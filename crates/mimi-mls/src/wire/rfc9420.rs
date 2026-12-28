@@ -6,9 +6,7 @@ use std::time::SystemTime;
 pub(crate) mod spec;
 
 use openmls::ciphersuite::hash_ref::make_key_package_ref;
-use openmls::credentials::CredentialType;
 use openmls::extensions::Extensions;
-use openmls::extensions::RequiredCapabilitiesExtension;
 use openmls::framing::{MlsMessageBodyIn, MlsMessageIn};
 use openmls::key_packages::KeyPackageIn;
 use openmls::key_packages::errors::KeyPackageVerifyError;
@@ -322,12 +320,19 @@ impl KeyPackage {
                 other => KeyPackageError::Invalid(other.into()),
             })?;
 
-        let leaf_node = key_package.leaf_node();
-        let capabilities = leaf_node.capabilities();
-        check_leaf_node_capabilities(leaf_node, capabilities)?;
+        // Every field below this line is read from mimid's own decode of
+        // the same bytes, not from OpenMLS's (bead mimid-xhtb.11.2).
+        // OpenMLS is kept above for the two things that need crypto, the
+        // signatures and the reference hash, which bead mimid-xhtb.11 job
+        // 3 covers.
+        let mine = spec::KeyPackage::tls_deserialize_exact(&self.bytes)
+            .map_err(|e| KeyPackageError::Invalid(e.into()))?;
+        let leaf_node = &mine.leaf_node;
+        check_leaf_node_capabilities(leaf_node)?;
         // mls-extensions-11 §5: part of LeafNode validation, so it applies
         // to the LeafNode in a KeyPackage.
-        if let Some(id) = crate::member::first_unlisted_entry(leaf_node) {
+        let dictionary = leaf_node.dictionary();
+        if let Some(id) = crate::member::first_unlisted_entry(&dictionary) {
             return Err(KeyPackageError::LeafComponentNotListed(id));
         }
 
@@ -352,26 +357,31 @@ impl KeyPackage {
         // mls-extensions-11 §6.4.2: the component's data is empty. An entry
         // with data is malformed and is ignored rather than failing the
         // KeyPackage, which then counts as an ordinary one-time KeyPackage
-        // (decision mimid-1wgh.7.26).
-        let last_resort = key_package
-            .extensions()
-            .app_data_dictionary()
-            .and_then(|extension| extension.dictionary().get(&LAST_RESORT_KEY_PACKAGE))
-            .is_some_and(<[u8]>::is_empty);
+        // (decision mimid-1wgh.7.26). The KeyPackage's own dictionary, not
+        // its LeafNode's.
+        let last_resort = mine
+            .extension(spec::APP_DATA_DICTIONARY)
+            .and_then(spec::AppDataDictionary::read)
+            .and_then(|dictionary| {
+                dictionary
+                    .get(LAST_RESORT_KEY_PACKAGE)
+                    .map(<[u8]>::is_empty)
+            })
+            .unwrap_or(false);
 
-        let credential = leaf_node.credential();
+        let credential_type = leaf_node.credential.credential_type;
+        let content = leaf_node.credential.content.as_slice().to_vec();
         Ok(VerifiedKeyPackageInfo {
-            identity: (credential.credential_type() == CredentialType::Basic)
-                .then(|| credential.serialized_content().to_vec()),
-            credential: credential.clone(),
-            signature_key: leaf_node.signature_key().as_slice().to_vec(),
+            identity: (credential_type == spec::CREDENTIAL_TYPE_BASIC).then(|| content.clone()),
+            credential: (credential_type, content),
+            signature_key: leaf_node.signature_key.as_slice().to_vec(),
             reference,
             last_resort,
             cipher_suite,
             not_before: lifetime.not_before(),
             not_after: lifetime.not_after(),
-            capabilities: capabilities.clone(),
-            app_components: crate::member::leaf_list(leaf_node, crate::identity::APP_COMPONENTS)
+            capabilities: leaf_node.capabilities.clone(),
+            app_components: crate::member::leaf_list(&dictionary, crate::identity::APP_COMPONENTS)
                 .into_iter()
                 .collect(),
         })
@@ -381,27 +391,25 @@ impl KeyPackage {
 /// RFC 9420 §7.2 and §7.3: every non-default extension in the LeafNode's
 /// `extensions`, and the LeafNode's credential type, must be listed in its
 /// `capabilities`.
-fn check_leaf_node_capabilities(
-    leaf_node: &openmls::prelude::LeafNode,
-    capabilities: &openmls::prelude::Capabilities,
-) -> Result<(), KeyPackageError> {
+fn check_leaf_node_capabilities(leaf_node: &spec::LeafNode) -> Result<(), KeyPackageError> {
+    let capabilities = &leaf_node.capabilities;
     let unlisted = leaf_node
-        .extensions()
+        .extensions
         .iter()
-        .map(|extension| extension.extension_type())
+        .map(|extension| extension.extension_type)
         .find(|extension_type| {
-            !DEFAULT_EXTENSION_TYPES.contains(&u16::from(*extension_type))
-                && !capabilities.extensions().contains(extension_type)
+            !DEFAULT_EXTENSION_TYPES.contains(extension_type)
+                && !capabilities.extensions.contains(extension_type)
         });
     if let Some(extension_type) = unlisted {
         return Err(KeyPackageError::Invalid(
-            format!("LeafNode extension {extension_type:?} is not in its capabilities").into(),
+            format!("LeafNode extension {extension_type:#06x} is not in its capabilities").into(),
         ));
     }
-    let credential_type = leaf_node.credential().credential_type();
-    if !capabilities.credentials().contains(&credential_type) {
+    let credential_type = leaf_node.credential.credential_type;
+    if !capabilities.credentials.contains(&credential_type) {
         return Err(KeyPackageError::Invalid(
-            format!("LeafNode credential type {credential_type:?} is not in its capabilities")
+            format!("LeafNode credential type {credential_type:#06x} is not in its capabilities")
                 .into(),
         ));
     }
@@ -414,14 +422,17 @@ fn check_leaf_node_capabilities(
 #[derive(Clone, Debug)]
 pub struct VerifiedKeyPackageInfo {
     identity: Option<Vec<u8>>,
-    credential: openmls::prelude::Credential,
+    /// The credential as its type and content, which is
+    /// [`crate::backend::CredentialView`] (bead mimid-xhtb.11.2): the
+    /// did:webvh and X.509 checks take it through that trait.
+    credential: (u16, Vec<u8>),
     signature_key: Vec<u8>,
     reference: KeyPackageRef,
     last_resort: bool,
     cipher_suite: CipherSuite,
     not_before: u64,
     not_after: u64,
-    capabilities: openmls::prelude::Capabilities,
+    capabilities: spec::Capabilities,
     app_components: Vec<u16>,
 }
 
@@ -484,10 +495,10 @@ impl VerifiedKeyPackageInfo {
         trust: &crate::x509::TrustStore,
         now: u64,
     ) -> Result<Option<crate::x509::X509Credential>, crate::x509::X509Error> {
-        if self.credential.credential_type() != CredentialType::X509 {
+        if self.credential.0 != crate::x509::CREDENTIAL_TYPE_X509 {
             return Ok(None);
         }
-        let x509 = crate::x509::X509Credential::from_content(self.credential.serialized_content())?;
+        let x509 = crate::x509::X509Credential::from_content(&self.credential.1)?;
         x509.check_binding(&self.signature_key)?;
         x509.validate(trust, now)
             .map_err(crate::x509::X509Error::Chain)?;
@@ -538,28 +549,28 @@ impl VerifiedKeyPackageInfo {
         required_capabilities: &RequiredCapabilities,
         acceptable_suites: &[CipherSuite],
     ) -> bool {
-        // `required_capabilities` was decoded through this same OpenMLS type,
-        // so decoding it again only fails if OpenMLS changes; refusing is
-        // the fail-closed answer then.
+        // `required_capabilities` already decoded through this same type
+        // when it was built, so decoding it again only fails if that
+        // type changes; refusing is the fail-closed answer then.
         let Ok(required) =
-            RequiredCapabilitiesExtension::tls_deserialize_exact(required_capabilities.as_bytes())
+            spec::RequiredCapabilities::tls_deserialize_exact(required_capabilities.as_bytes())
         else {
             return false;
         };
         let capabilities = &self.capabilities;
         acceptable_suites.contains(&self.cipher_suite)
-            && required.extension_types().iter().all(|extension_type| {
-                DEFAULT_EXTENSION_TYPES.contains(&u16::from(*extension_type))
-                    || capabilities.extensions().contains(extension_type)
+            && required.extension_types.iter().all(|extension_type| {
+                DEFAULT_EXTENSION_TYPES.contains(extension_type)
+                    || capabilities.extensions.contains(extension_type)
             })
-            && required.proposal_types().iter().all(|proposal_type| {
-                DEFAULT_PROPOSAL_TYPES.contains(&u16::from(*proposal_type))
-                    || capabilities.proposals().contains(proposal_type)
+            && required.proposal_types.iter().all(|proposal_type| {
+                DEFAULT_PROPOSAL_TYPES.contains(proposal_type)
+                    || capabilities.proposals.contains(proposal_type)
             })
             && required
-                .credential_types()
+                .credential_types
                 .iter()
-                .all(|credential_type| capabilities.credentials().contains(credential_type))
+                .all(|credential_type| capabilities.credentials.contains(credential_type))
     }
 
     /// Returns whether the LeafNode's `app_components` lists every
@@ -998,5 +1009,124 @@ impl Deserialize for MLSMessage {
             }
         }
         Ok(message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A LeafNode listing `extensions` and `credentials` in its
+    /// capabilities, carrying `extension_types` and a credential of
+    /// `credential_type`.
+    fn leaf_node(
+        extension_types: &[u16],
+        credential_type: u16,
+        extensions: Vec<u16>,
+        credentials: Vec<u16>,
+    ) -> spec::LeafNode {
+        spec::LeafNode {
+            encryption_key: vec![1; 32].into(),
+            signature_key: vec![2; 32].into(),
+            credential: spec::Credential {
+                credential_type,
+                content: b"alice".to_vec().into(),
+            },
+            capabilities: spec::Capabilities {
+                versions: vec![1],
+                cipher_suites: vec![1],
+                extensions,
+                proposals: Vec::new(),
+                credentials,
+            },
+            leaf_node_source: spec::LeafNodeSource::Update,
+            extensions: extension_types
+                .iter()
+                .map(|extension_type| spec::Extension {
+                    extension_type: *extension_type,
+                    extension_data: Vec::new().into(),
+                })
+                .collect(),
+            signature: vec![3; 64].into(),
+        }
+    }
+
+    /// RFC 9420 §7.2: a non-default extension in a LeafNode's
+    /// `extensions` that its `capabilities` does not list is refused.
+    #[test]
+    fn a_leaf_nodes_extensions_must_be_in_its_capabilities() {
+        const UNLISTED: u16 = 0xf00d;
+
+        let leaf = leaf_node(
+            &[UNLISTED],
+            spec::CREDENTIAL_TYPE_BASIC,
+            Vec::new(),
+            vec![spec::CREDENTIAL_TYPE_BASIC],
+        );
+        assert!(matches!(
+            check_leaf_node_capabilities(&leaf),
+            Err(KeyPackageError::Invalid(_))
+        ));
+
+        let leaf = leaf_node(
+            &[UNLISTED],
+            spec::CREDENTIAL_TYPE_BASIC,
+            vec![UNLISTED],
+            vec![spec::CREDENTIAL_TYPE_BASIC],
+        );
+        assert!(
+            check_leaf_node_capabilities(&leaf).is_ok(),
+            "and is accepted once the capabilities list it"
+        );
+    }
+
+    /// RFC 9420 §7.2: the default extension types are supported without
+    /// being listed, so one of those is accepted unlisted.
+    #[test]
+    fn a_default_extension_type_need_not_be_listed() {
+        let leaf = leaf_node(
+            &[*DEFAULT_EXTENSION_TYPES.end()],
+            spec::CREDENTIAL_TYPE_BASIC,
+            Vec::new(),
+            vec![spec::CREDENTIAL_TYPE_BASIC],
+        );
+
+        assert!(check_leaf_node_capabilities(&leaf).is_ok());
+    }
+
+    /// RFC 9420 §7.3: a LeafNode's `credential_type` must be in its
+    /// `capabilities`, and no credential type is default.
+    #[test]
+    fn a_leaf_nodes_credential_type_must_be_in_its_capabilities() {
+        let leaf = leaf_node(
+            &[],
+            crate::x509::CREDENTIAL_TYPE_X509,
+            Vec::new(),
+            vec![spec::CREDENTIAL_TYPE_BASIC],
+        );
+        assert!(matches!(
+            check_leaf_node_capabilities(&leaf),
+            Err(KeyPackageError::Invalid(_))
+        ));
+
+        let leaf = leaf_node(
+            &[],
+            crate::x509::CREDENTIAL_TYPE_X509,
+            Vec::new(),
+            vec![crate::x509::CREDENTIAL_TYPE_X509],
+        );
+        assert!(
+            check_leaf_node_capabilities(&leaf).is_ok(),
+            "and is accepted once the capabilities list it"
+        );
+
+        let leaf = leaf_node(&[], spec::CREDENTIAL_TYPE_BASIC, Vec::new(), Vec::new());
+        assert!(
+            matches!(
+                check_leaf_node_capabilities(&leaf),
+                Err(KeyPackageError::Invalid(_))
+            ),
+            "basic is not exempt: RFC 9420 §7.2 makes no credential type default"
+        );
     }
 }

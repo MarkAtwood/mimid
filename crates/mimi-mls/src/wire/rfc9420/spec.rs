@@ -42,7 +42,7 @@
 //! not know is not a reason to refuse the structure that carries it.
 //! Deciding what an unknown value means is the caller's job.
 
-use tls_codec::{TlsDeserialize, TlsSerialize, TlsSize, VLBytes};
+use tls_codec::{Deserialize as _, TlsDeserialize, TlsSerialize, TlsSize, VLBytes};
 
 /// RFC 9420 §5.2: `opaque HashReference<V>`, which `KeyPackageRef` and
 /// `ProposalRef` both are.
@@ -224,6 +224,119 @@ pub(crate) struct LeafNode {
     pub(crate) signature: VLBytes,
 }
 
+/// The body of the first `extension_type` extension in `extensions`, or
+/// `None` when there is none.
+///
+/// First rather than only: RFC 9420 does not forbid a repeated extension
+/// type, and a reader that refused one would refuse an object the group
+/// accepted.
+fn extension(extensions: &[Extension], extension_type: u16) -> Option<&[u8]> {
+    extensions
+        .iter()
+        .find(|extension| extension.extension_type == extension_type)
+        .map(|extension| extension.extension_data.as_slice())
+}
+
+impl KeyPackage {
+    /// The body of the KeyPackage's own `extension_type` extension, which
+    /// is not its LeafNode's: `last_resort_key_package` is a KeyPackage
+    /// extension (mls-extensions-11 §6.4.2).
+    pub(crate) fn extension(&self, extension_type: u16) -> Option<&[u8]> {
+        extension(&self.extensions, extension_type)
+    }
+}
+
+impl LeafNode {
+    /// The LeafNode's `app_data_dictionary` as a [`crate::backend::AppData`],
+    /// with no entries where the LeafNode has no dictionary or a
+    /// malformed one ([`AppDataDictionary::read`]).
+    pub(crate) fn dictionary(&self) -> AppDataDictionary {
+        extension(&self.extensions, APP_DATA_DICTIONARY)
+            .and_then(AppDataDictionary::read)
+            .unwrap_or_default()
+    }
+}
+
+impl crate::backend::AppData for AppDataDictionary {
+    fn app_data(&self, component_id: crate::ComponentId) -> Option<&[u8]> {
+        self.get(component_id)
+    }
+
+    fn app_data_ids(&self) -> Vec<crate::ComponentId> {
+        self.component_data
+            .iter()
+            .map(|entry| entry.component_id)
+            .collect()
+    }
+}
+
+/// mls-extensions-11 §7.1.1: the `app_data_dictionary` extension type,
+/// 0x0006 (suggested), whose body is an [`AppDataDictionary`].
+pub(crate) const APP_DATA_DICTIONARY: u16 = 0x0006;
+
+/// mls-extensions-11 §4.6:
+///
+/// ```text
+/// struct {
+///     ComponentID component_id;
+///     opaque data<V>;
+/// } ComponentData;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub(crate) struct ComponentData {
+    /// `ComponentID component_id`, itself a `uint16`.
+    pub(crate) component_id: u16,
+    /// `opaque data<V>`.
+    pub(crate) data: VLBytes,
+}
+
+/// mls-extensions-11 §4.6:
+///
+/// ```text
+/// struct {
+///     ComponentData component_data<V>;
+/// } AppDataDictionary;
+/// ```
+///
+/// The section's two MUSTs — the entries sorted by `component_id`, and
+/// at most one entry per `component_id` — are checked at parse time by
+/// [`AppDataDictionary::read`], which is the only way this type is
+/// built from bytes. Sorted and unique together mean strictly
+/// ascending, so one pass over the pairs decides both.
+#[derive(Debug, Clone, Default, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub(crate) struct AppDataDictionary {
+    /// `ComponentData component_data<V>`.
+    pub(crate) component_data: Vec<ComponentData>,
+}
+
+impl AppDataDictionary {
+    /// The dictionary `data` encodes, or `None` if it is not exactly one
+    /// whole dictionary whose entries are strictly ascending by
+    /// `component_id` (mls-extensions-11 §4.6).
+    ///
+    /// `None` rather than an error because of what the caller does with
+    /// it: every dictionary mimid reads here sits in an untrusted leaf,
+    /// and [`crate::backend::AppData`] promises that a malformed one
+    /// reads as having no entries, so that one member's bad leaf is not
+    /// a refusal for the whole group.
+    pub(crate) fn read(data: &[u8]) -> Option<Self> {
+        let dictionary = Self::tls_deserialize_exact(data).ok()?;
+        dictionary
+            .component_data
+            .windows(2)
+            .all(|pair| pair[0].component_id < pair[1].component_id)
+            .then_some(dictionary)
+    }
+
+    /// The entry for `component_id`, or `None` when there is none.
+    pub(crate) fn get(&self, component_id: u16) -> Option<&[u8]> {
+        self.component_data
+            .binary_search_by_key(&component_id, |entry| entry.component_id)
+            .ok()
+            .map(|at| self.component_data[at].data.as_slice())
+    }
+}
+
 /// RFC 9420 §10:
 ///
 /// ```text
@@ -341,9 +454,26 @@ pub(crate) struct Welcome {
 
 #[cfg(test)]
 mod tests {
-    use tls_codec::{Deserialize as _, Serialize as _, Size as _};
+    use crate::backend::AppData as _;
+    use tls_codec::{Serialize as _, Size as _};
 
     use super::*;
+
+    /// An `AppDataDictionary` encoding `entries` in the order given, so
+    /// that a test can write an order the draft forbids.
+    fn dictionary(entries: &[(u16, &[u8])]) -> Vec<u8> {
+        AppDataDictionary {
+            component_data: entries
+                .iter()
+                .map(|(component_id, data)| ComponentData {
+                    component_id: *component_id,
+                    data: data.to_vec().into(),
+                })
+                .collect(),
+        }
+        .tls_serialize_detached()
+        .expect("encode")
+    }
 
     /// A `Capabilities` listing only `code_point`, in every one of its
     /// five lists, encoded.
@@ -537,6 +667,130 @@ mod tests {
         let mut trailing = encoded.clone();
         trailing.push(0);
         assert!(KeyPackage::tls_deserialize_exact(&trailing).is_err());
+    }
+
+    /// A dictionary's entries are readable by `component_id`, in the
+    /// order mls-extensions-11 §4.6 requires of them.
+    #[test]
+    fn a_dictionary_reads_its_entries_in_ascending_order() {
+        let encoded = dictionary(&[(1, b"one".as_slice()), (4, b"four"), (9, b"")]);
+        let read = AppDataDictionary::read(&encoded).expect("a sorted dictionary reads");
+
+        assert_eq!(read.app_data_ids(), vec![1, 4, 9]);
+        assert_eq!(read.get(1), Some(b"one".as_slice()));
+        assert_eq!(read.get(4), Some(b"four".as_slice()));
+        assert_eq!(
+            read.get(9),
+            Some(b"".as_slice()),
+            "an entry with no data is still an entry"
+        );
+        assert_eq!(read.get(2), None, "and an absent id is absent");
+    }
+
+    /// mls-extensions-11 §4.6: entries out of order are refused, and
+    /// OpenMLS refuses the same bytes.
+    #[test]
+    fn a_dictionary_whose_entries_are_out_of_order_is_refused() {
+        let encoded = dictionary(&[(4, b"four".as_slice()), (1, b"one")]);
+
+        assert_eq!(AppDataDictionary::read(&encoded), None);
+        assert!(
+            openmls::extensions::AppDataDictionary::tls_deserialize_exact(&encoded).is_err(),
+            "OpenMLS checks the same MUST, so the two agree"
+        );
+    }
+
+    /// mls-extensions-11 §4.6: at most one entry per `component_id`, so a
+    /// repeated id is refused even where it is not out of order.
+    #[test]
+    fn a_dictionary_that_repeats_a_component_id_is_refused() {
+        let encoded = dictionary(&[(4, b"first".as_slice()), (4, b"second")]);
+
+        assert_eq!(AppDataDictionary::read(&encoded), None);
+        assert!(
+            openmls::extensions::AppDataDictionary::tls_deserialize_exact(&encoded).is_err(),
+            "OpenMLS checks this MUST too"
+        );
+    }
+
+    /// A dictionary that is not exactly one whole dictionary is refused,
+    /// at every truncation and with any byte after it.
+    #[test]
+    fn a_dictionary_is_refused_unless_it_is_exactly_whole() {
+        let encoded = dictionary(&[(1, b"one".as_slice()), (4, b"four")]);
+        assert!(AppDataDictionary::read(&encoded).is_some());
+
+        for at in 0..encoded.len() {
+            assert_eq!(
+                AppDataDictionary::read(&encoded[..at]),
+                None,
+                "a dictionary truncated to {at} bytes must not read"
+            );
+        }
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert_eq!(AppDataDictionary::read(&trailing), None);
+    }
+
+    /// A LeafNode with no `app_data_dictionary`, or a malformed one, has
+    /// no entries rather than failing to read: [`crate::backend::AppData`]'s
+    /// rule, so that one member's bad leaf is not a refusal for the group.
+    #[test]
+    fn a_leaf_with_no_dictionary_or_a_bad_one_has_no_entries() {
+        let mut leaf = leaf_node(LeafNodeSource::Update);
+        assert_eq!(leaf.dictionary().app_data_ids(), Vec::<u16>::new());
+
+        for bad in [
+            // Out of order, which §4.6 forbids.
+            dictionary(&[(4, b"four".as_slice()), (1, b"one")]),
+            // Truncated.
+            vec![0xff],
+        ] {
+            leaf.extensions = vec![Extension {
+                extension_type: APP_DATA_DICTIONARY,
+                extension_data: bad.into(),
+            }];
+            assert_eq!(leaf.dictionary().app_data_ids(), Vec::<u16>::new());
+            assert_eq!(leaf.dictionary().app_data(4), None);
+        }
+
+        leaf.extensions = vec![Extension {
+            extension_type: APP_DATA_DICTIONARY,
+            extension_data: dictionary(&[(1, b"one".as_slice())]).into(),
+        }];
+        assert_eq!(leaf.dictionary().app_data_ids(), vec![1]);
+        assert_eq!(leaf.dictionary().app_data(1), Some(b"one".as_slice()));
+    }
+
+    /// A KeyPackage's own extensions are not its LeafNode's, which is
+    /// what `last_resort_key_package` depends on (mls-extensions-11
+    /// §6.4.2): it is a KeyPackage extension.
+    #[test]
+    fn a_key_packages_extensions_are_not_its_leaf_nodes() {
+        let encoded = key_package();
+        let mut package = KeyPackage::tls_deserialize_exact(&encoded).expect("the fixture decodes");
+        package.leaf_node.extensions = vec![Extension {
+            extension_type: APP_DATA_DICTIONARY,
+            extension_data: dictionary(&[(4, b"leaf".as_slice())]).into(),
+        }];
+
+        assert_eq!(
+            package.extension(APP_DATA_DICTIONARY),
+            None,
+            "a dictionary on the leaf is not the KeyPackage's"
+        );
+
+        package.extensions = vec![Extension {
+            extension_type: APP_DATA_DICTIONARY,
+            extension_data: dictionary(&[(4, b"package".as_slice())]).into(),
+        }];
+        assert_eq!(
+            package
+                .extension(APP_DATA_DICTIONARY)
+                .and_then(AppDataDictionary::read)
+                .and_then(|read| read.get(4).map(<[u8]>::to_vec)),
+            Some(b"package".to_vec())
+        );
     }
 
     /// Each list of a `Capabilities` is the one the RFC puts at that
