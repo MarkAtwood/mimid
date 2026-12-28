@@ -2,9 +2,9 @@
 
 use std::io::Read;
 
-use openmls::component::ComponentData;
 use tls_codec::{Deserialize, Serialize, VLBytes};
 
+use super::rfc9420::spec::{AppDataDictionary as Dictionary, ComponentData};
 use super::{decode_canonical, impl_encoding_from_bytes};
 
 /// mls-extensions-11 §4.6: `AppDataDictionary`, the content of an
@@ -16,7 +16,7 @@ use super::{decode_canonical, impl_encoding_from_bytes};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppDataDictionary {
     bytes: Vec<u8>,
-    dictionary: openmls::extensions::AppDataDictionary,
+    dictionary: Dictionary,
 }
 
 impl_encoding_from_bytes!(AppDataDictionary);
@@ -31,13 +31,16 @@ impl AppDataDictionary {
     /// order or repeat a `component_id`, and a tls_codec error if an entry
     /// is too large to encode.
     pub fn new(entries: &[(u16, &[u8])]) -> Result<Self, tls_codec::Error> {
-        let component_data: Vec<ComponentData> = entries
-            .iter()
-            .map(|&(component_id, data)| {
-                ComponentData::from_parts(component_id, VLBytes::new(data.to_vec()))
-            })
-            .collect();
-        Self::tls_deserialize_exact(component_data.tls_serialize_detached()?)
+        let dictionary = Dictionary {
+            component_data: entries
+                .iter()
+                .map(|&(component_id, data)| ComponentData {
+                    component_id,
+                    data: VLBytes::new(data.to_vec()),
+                })
+                .collect(),
+        };
+        Self::tls_deserialize_exact(dictionary.tls_serialize_detached()?)
     }
 
     /// Whether the dictionary has no entries.
@@ -47,14 +50,15 @@ impl AppDataDictionary {
 
     /// Returns the `data` of the entry for `component_id`, if present.
     pub fn get(&self, component_id: u16) -> Option<&[u8]> {
-        self.dictionary.get(&component_id)
+        self.dictionary.get(component_id)
     }
 
     /// Returns the `(component_id, data)` entries in order.
     pub fn entries(&self) -> impl Iterator<Item = (u16, &[u8])> {
         self.dictionary
-            .entries()
-            .map(|entry| (entry.id(), entry.data()))
+            .component_data
+            .iter()
+            .map(|entry| (entry.component_id, entry.data.as_slice()))
     }
 }
 
@@ -75,8 +79,13 @@ impl Default for AppDataDictionary {
 
 impl Deserialize for AppDataDictionary {
     fn tls_deserialize<R: Read>(bytes: &mut R) -> Result<Self, tls_codec::Error> {
-        let (dictionary, bytes) =
-            decode_canonical::<openmls::extensions::AppDataDictionary, R>(bytes)?;
+        let (dictionary, bytes) = decode_canonical::<Dictionary, R>(bytes)?;
+        // mls-extensions-11 §4.6's two MUSTs. `decode_canonical` proves
+        // the encoding canonical, not that the entries are ordered, and
+        // the type this replaced checked them on deserialization.
+        if let Some(fault) = dictionary.ordering_fault() {
+            return Err(tls_codec::Error::DecodingError(fault.to_owned()));
+        }
         Ok(Self { bytes, dictionary })
     }
 }

@@ -338,11 +338,34 @@ impl AppDataDictionary {
     /// a refusal for the whole group.
     pub(crate) fn read(data: &[u8]) -> Option<Self> {
         let dictionary = Self::tls_deserialize_exact(data).ok()?;
-        dictionary
-            .component_data
-            .windows(2)
-            .all(|pair| pair[0].component_id < pair[1].component_id)
-            .then_some(dictionary)
+        dictionary.ordering_fault().is_none().then_some(dictionary)
+    }
+
+    /// Which of mls-extensions-11 §4.6's two MUSTs the entries break, if
+    /// either: sorted by `component_id`, and at most one entry per
+    /// `component_id`.
+    ///
+    /// The two are reported apart because they are two rules, and a
+    /// reader told only "not strictly ascending" cannot tell which of
+    /// its own invariants slipped.
+    ///
+    /// Separate from [`AppDataDictionary::read`] because the two callers
+    /// reach the decoded value by different routes: `read` from a byte
+    /// slice, and [`crate::wire::AppDataDictionary`] from
+    /// [`crate::wire::decode_canonical`], which has already proved the
+    /// encoding canonical and must not decode it a second time.
+    pub(crate) fn ordering_fault(&self) -> Option<&'static str> {
+        self.component_data.windows(2).find_map(|pair| {
+            match pair[0].component_id.cmp(&pair[1].component_id) {
+                std::cmp::Ordering::Less => None,
+                std::cmp::Ordering::Equal => {
+                    Some("AppDataDictionary has duplicate entries for one component_id")
+                }
+                std::cmp::Ordering::Greater => {
+                    Some("AppDataDictionary entries are out of order by component_id")
+                }
+            }
+        })
     }
 
     /// The entry for `component_id`, or `None` when there is none.
