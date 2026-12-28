@@ -1,0 +1,30 @@
+{
+  "id": "mimid-xhtb.11.1",
+  "title": "mimi-mls: mimid's own canonical decoders for the ten wire newtypes",
+  "description": "The ten types that decode through decode_canonical::\u003copenmls::X\u003e:\nSignaturePublicKey, ProposalRef, KeyPackageRef, Credential,\nHPKECiphertext, Capabilities, RequiredCapabilities, ExternalSender,\nKeyPackage, Welcome.\n\nEach keeps only 'bytes', so the decoder's whole job is to prove the\nbytes are one canonical value of that RFC 9420 structure and say how\nmany it consumed. Write mimid's own, strict per AGENTS.md: reject\nnon-canonical vector lengths, trailing bytes and invalid enum values,\nand name every size and count limit, computed from what it guards.\n\nSafe to do first because the mlswg fixture tests in\ntests/wire_mlswg.rs cover all ten and do not change: they decode,\ncompare, re-encode and require byte-identical output, so a decoder\nthat is wrong about any of these fails there. tests/wire_emls.rs\nkeeps emls as the second opinion.\n\nHostile input per AGENTS.md: values at and past every limit, deep\nnesting, huge vectors, truncation at every offset.",
+  "status": "in_progress",
+  "priority": 3,
+  "issue_type": "task",
+  "assignee": "claude-code/6ef004e3",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-28T07:31:33.516539596Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-28T07:31:52.221746269Z",
+  "started_at": "2026-12-28T07:31:52.221746269Z",
+  "lease_expires_at": "2026-12-28T07:36:52.221746269Z",
+  "heartbeat_at": "2026-12-28T07:31:52.221746269Z",
+  "labels": [
+    "architecture",
+    "mls"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-xhtb.11.1",
+      "depends_on_id": "mimid-xhtb.11",
+      "type": "parent-child",
+      "created_at": "2026-12-28T07:31:33.588413481Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}
