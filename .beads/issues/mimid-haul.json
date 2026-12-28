@@ -1,0 +1,16 @@
+{
+  "id": "mimid-haul",
+  "title": "beads: the human label is epic-wide in mimid-xhtb.3, so it signals nothing",
+  "description": "Every sub-issue of mimid-xhtb.3 carries the labels architecture,\nhuman, mls, inherited when the sub-issues were filed on 2026-12-28.\nFour of them (.3.1, .3.2, .3.3, .3.4.1) have since been done and closed\nwithout needing Mark for anything but one decision, so the label did\nnot mean what AGENTS.md says it means.\n\nAGENTS.md: 'When running unattended, turn an open question into a bead\nlabelled human instead of blocking on it.' That makes 'human' a signal\nto stop and ask. A label every bead in an epic carries cannot carry\nthat signal, and an agent picking work by it would either block on all\nseven or learn to ignore it everywhere, which is worse.\n\nFound 2026-12-27 while starting mimid-xhtb.3.4.2: I had labelled\n.3.4.1 'human' to flag the credential_content decision and found it\nwas already labelled, so the flag I thought I had raised was invisible.\nWhat actually flagged it was releasing the claim and writing the\nquestion into the notes.\n\nNot fixed in place, because which beads genuinely need Mark is his\ncall, not a tidy-up: proposal is to strip 'human' from the sub-issues\nof mimid-xhtb.3 that no longer have an open question, and keep it only\nwhere the notes hold one. Check the other epics for the same pattern\nbefore doing it.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-28T06:26:25.175197016Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-28T06:26:30.326015891Z",
+  "labels": [
+    "process",
+    "human"
+  ]
+}
