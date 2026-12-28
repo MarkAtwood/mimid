@@ -1,0 +1,4 @@
+{"id":"01a2bc3e-6693-7c02-aff5-faf9306dc3fe","issue_id":"mimid-xhtb.11.5","event_type":"created","actor":"claude-code/6ef004e3","old_value":"","new_value":"","created_at":"2026-12-28T10:42:15.827787954Z"}
+{"id":"01a2bc3e-669c-77c1-be79-5eb663bea4e7","issue_id":"mimid-xhtb.11.5","event_type":"label_added","actor":"claude-code/6ef004e3","comment":"Added label: human","created_at":"2026-12-28T10:42:15.836509021Z"}
+{"id":"01a2bc3e-66a2-7125-bfbb-ec984999f7c4","issue_id":"mimid-xhtb.11.5","event_type":"label_added","actor":"claude-code/6ef004e3","comment":"Added label: architecture","created_at":"2026-12-28T10:42:15.842075899Z"}
+{"id":"01a2bc3e-66a9-763e-92cb-260cd4aea713","issue_id":"mimid-xhtb.11.5","event_type":"label_added","actor":"claude-code/6ef004e3","comment":"Added label: mls","created_at":"2026-12-28T10:42:15.849413808Z"}
