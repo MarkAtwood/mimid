@@ -387,6 +387,156 @@ impl EmlsState {
     }
 }
 
+/// The bridge from this crate's wire newtypes to emls's decoders (bead
+/// mimid-xhtb.3.3).
+///
+/// [`crate::wire`]'s newtypes hold the bytes they were decoded from and
+/// use a library's decoder only to prove those bytes canonical: decode,
+/// re-encode, and require the same bytes back. This module says which
+/// emls type proves which newtype, so the same bytes can be put to both
+/// libraries and their answers compared, which is what epic mimid-xhtb
+/// exists to do.
+///
+/// It is a mapping and a check, not a second set of wire types. Nothing
+/// here holds a decoded emls value: a difference between the two
+/// libraries shows up as one accepting bytes the other refuses, or as a
+/// different re-encoding, and both are visible without keeping the
+/// value.
+pub mod codec {
+    use ::emls_codec::{
+        Decode, Encode,
+        read::{ReadDecodeError, decode_from_read},
+    };
+
+    /// Why emls refused bytes that this crate's wire newtype holds or
+    /// was offered.
+    #[derive(Debug, thiserror::Error)]
+    pub enum CodecError {
+        /// emls could not decode the bytes, they were truncated, or
+        /// re-encoding the value did not reproduce them.
+        #[error("emls did not accept the bytes as a canonical {type_name}")]
+        Refused {
+            /// The emls type the bytes were offered to.
+            type_name: &'static str,
+            /// emls's own reason.
+            #[source]
+            source: ReadDecodeError,
+        },
+        /// emls decoded a value from the front of the bytes and left
+        /// some over. A wire newtype holds one whole structure, so
+        /// bytes after it are not part of it.
+        #[error("emls decoded a {type_name} from the first {used} of {offered} bytes")]
+        Trailing {
+            /// The emls type the bytes were offered to.
+            type_name: &'static str,
+            /// How many bytes the value took.
+            used: usize,
+            /// How many were offered.
+            offered: usize,
+        },
+    }
+
+    /// The emls type that proves one of this crate's wire newtypes
+    /// canonical.
+    ///
+    /// Implemented on the newtype rather than carried as a parameter so
+    /// that the pairing is written once, here, and a caller comparing
+    /// the two libraries names only the mimid type it already has.
+    pub trait ProvedBy {
+        /// emls's structure for the same RFC 9420 or draft definition.
+        type Emls: Decode + Encode;
+
+        /// Its name, for an error that says what the bytes were offered
+        /// to.
+        const EMLS_TYPE: &'static str;
+    }
+
+    /// Decodes `bytes` as the emls structure that proves `W`, requiring
+    /// them to be exactly one canonical value.
+    ///
+    /// The byte budget is `bytes.len()`: the limit this decode needs is
+    /// the input it was given, which is known here and not at compile
+    /// time, so this takes the run-time limit of
+    /// [`decode_from_read`] rather than the compile-time bound of
+    /// `emls_codec`'s `TlsValue`. AGENTS.md asks for a limit computed
+    /// from what it guards in preference to a fixed number, and the
+    /// bytes in hand are what this one guards.
+    ///
+    /// emls checks canonicality itself: `decode_from_read` re-encodes
+    /// every value and refuses input its encoding does not reproduce,
+    /// which is the same rule [`crate::wire`] applies with OpenMLS.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodecError::Refused`] if emls does not accept the bytes
+    /// as one canonical value of its type, and [`CodecError::Trailing`]
+    /// if it accepts a value shorter than the bytes offered.
+    pub fn canonical<W: ProvedBy>(bytes: &[u8]) -> Result<(), CodecError> {
+        let mut reader = bytes;
+        let decoded =
+            decode_from_read::<W::Emls, _>(&mut reader, bytes.len()).map_err(|source| {
+                CodecError::Refused {
+                    type_name: W::EMLS_TYPE,
+                    source,
+                }
+            })?;
+        let used = decoded.bytes().len();
+        if used != bytes.len() {
+            return Err(CodecError::Trailing {
+                type_name: W::EMLS_TYPE,
+                used,
+                offered: bytes.len(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Pairs a wire newtype with the emls structure for the same
+    /// definition.
+    macro_rules! proved_by {
+        ($(#[$meta:meta])* $wire:ty => $emls:ty) => {
+            $(#[$meta])*
+            impl ProvedBy for $wire {
+                type Emls = $emls;
+                const EMLS_TYPE: &'static str = stringify!($emls);
+            }
+        };
+    }
+
+    proved_by! {
+        /// RFC 9420 §6: `MLSMessage`.
+        crate::wire::MLSMessage => ::emls::messages::MlsMessage
+    }
+    proved_by! {
+        /// RFC 9420 §10: `KeyPackage`.
+        crate::wire::KeyPackage => ::emls::messages::KeyPackage
+    }
+    proved_by! {
+        /// RFC 9420 §12.4.3.1: `Welcome`.
+        crate::wire::Welcome => ::emls::messages::Welcome
+    }
+    proved_by! {
+        /// RFC 9420 §12.4.3.2: `GroupInfo`.
+        crate::wire::GroupInfo => ::emls::messages::GroupInfo
+    }
+    proved_by! {
+        /// RFC 9420 §7.1: `Credential`.
+        crate::wire::Credential => ::emls::messages::Credential
+    }
+    proved_by! {
+        /// RFC 9420 §7.2: `Capabilities`.
+        crate::wire::Capabilities => ::emls::messages::Capabilities
+    }
+    proved_by! {
+        /// RFC 9420 §12.4.3.1: `ExternalSender`.
+        crate::wire::ExternalSender => ::emls::messages::ExternalSender
+    }
+    proved_by! {
+        /// RFC 9420 §11.1: `RequiredCapabilities`.
+        crate::wire::RequiredCapabilities => ::emls::messages::RequiredCapabilities
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

@@ -793,7 +793,9 @@ the seam. `wire`'s codecs, `label`, `identity` and `didwebvh` still
 name OpenMLS directly: about 70 uses across six files, none of them in
 test code. Those are the parts of mimi-mls that are the spec rather
 than the library, and section 3 says they should name no library at
-all. Until they are moved, choosing emls would choose a backend for the
+all. In `wire` those uses are lighter than the count suggests, as
+section 6d records: the wire types hold bytes, not library values, and
+OpenMLS is the validator rather than the representation. Until they are moved, choosing emls would choose a backend for the
 group while the codecs, the labelled crypto and the credential rules
 around it stayed on OpenMLS, which is not a second implementation of
 anything — it is one implementation wearing two names, and a
@@ -849,6 +851,47 @@ same `Changes` to the SQL store and to a `BTreeMap` through emls's own
 require the two to agree. A rule mimid gets wrong shows up as a
 difference from emls's own answer, and so does a rule emls changes
 under us.
+
+## 6d. A wire type holds bytes, so a second library only has to agree (bead mimid-xhtb.3.3)
+
+`wire`'s types hold `bytes: Vec<u8>`, the exact encoding they were
+decoded from, plus the fields mimid reads out of it: `Welcome` keeps
+its `new_member_refs`, `GroupInfo` its extensions and whether a ratchet
+tree is among them, `MLSMessage` its wire format, content type, group
+ID and the rest, and the `opaque_wire_type!` newtypes keep nothing but
+the bytes. None of them holds a library's value. A library appears in
+two jobs instead: as the decoder that proves the bytes canonical, and
+as the thing that pulls those extracted fields out.
+
+That is why a second library needs no second set of wire types.
+`backend::emls::codec::ProvedBy` pairs a wire newtype with the emls
+structure for the same RFC 9420 definition — eight so far: MLSMessage,
+KeyPackage, Welcome, GroupInfo, Credential, Capabilities,
+ExternalSender, RequiredCapabilities — and `canonical::<W>(bytes)` puts
+the bytes to emls and asks the same question `decode_canonical` asks
+OpenMLS. emls answers it itself: `decode_from_read` re-encodes every
+value and refuses input its encoding does not reproduce.
+
+The byte budget is the input's own length. `emls_codec` offers a
+compile-time bound (`TlsValue`) and a run-time one
+(`read::decode_from_read`); AGENTS.md asks for a limit computed from
+what it guards rather than a fixed number, and here that is the bytes
+in hand.
+
+What this buys now is evidence. The mlswg vectors in
+`tests/fixtures/mlswg` come from the working group, outside both
+libraries, so neither is the other's oracle: `tests/wire_emls.rs` puts
+all 21 of them to emls — three ciphersuites of KeyPackage, Welcome,
+GroupInfo, three PublicMessages and a PrivateMessage, framed and
+unframed — and emls accepts every one as exactly one canonical value,
+agreeing with OpenMLS throughout. It refuses every truncated prefix,
+refuses a trailing byte, and refuses a Welcome offered as a KeyPackage,
+so the pairings are checked by the vectors rather than taken on trust.
+
+What it does not buy is a production path: `wire` still calls OpenMLS,
+because the field extraction in job two has not moved. That is bead
+mimid-xhtb.11, and this section is why it is a smaller job than its
+file counts suggest.
 
 ## 7. Limitations
 

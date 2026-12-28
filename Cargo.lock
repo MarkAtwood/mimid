@@ -2641,6 +2641,7 @@ version = "0.1.0"
 dependencies = [
  "der 0.8.2",
  "emls",
+ "emls-codec",
  "mimid-telemetry",
  "mls-didwebvh",
  "mls-rs",

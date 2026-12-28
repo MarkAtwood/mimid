@@ -10,7 +10,7 @@ description = "MLS layer for the mimid MIMI reference implementation"
 # mimid-xhtb. Off by default, so a default build resolves no emls crate
 # at all. It does not change which backend a build runs on: see
 # `backend`'s module documentation for why it cannot yet.
-emls = ["dep:emls"]
+emls = ["dep:emls", "dep:emls-codec"]
 
 [dependencies]
 openmls.workspace = true
@@ -20,6 +20,11 @@ openmls.workspace = true
 # the gate and CI must build what a user of this crate would get. One
 # consumer, so the pin lives here and not in [workspace.dependencies].
 emls = { version = "=0.3.0", optional = true }
+# emls's codec, named directly for its `std` feature: `read` is where the
+# run-time byte budget lives, and emls does not turn that feature on
+# itself. Same exact version as the one `emls` depends on, or the Decode
+# and Encode bounds would be a different crate's traits.
+emls-codec = { version = "=0.3.0", features = ["std"], optional = true }
 openmls_rust_crypto.workspace = true
 openmls_sqlite_storage.workspace = true
 openmls_traits.workspace = true
