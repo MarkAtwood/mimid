@@ -1,0 +1,35 @@
+{
+  "id": "mimid-xhtb.3.6",
+  "title": "mimi-mls: run the fixture and interop tests against both backends",
+  "description": "Step 5 of mimid-xhtb.3's approved plan.\n\nRun mimi-mls's fixture tests and the interop tools against both backends, so the emls backend is held to the same evidence the OpenMLS one is rather than to a suite of its own.\n\nEvery behavioural difference is recorded, never smoothed over: a bug in one backend, or, where the drafts admit both readings, a decision bead citing the draft and section, or a wg bead if the spec looks wrong (AGENTS.md). A difference found and not written down is the failure mode this step exists to prevent.\n\nThis is also where the cost of the second backend becomes visible: say in the close note what the doubled matrix adds to the gate's wall time.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-28T02:26:07.045317344Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-28T02:26:07.045317344Z",
+  "labels": [
+    "architecture",
+    "human",
+    "mls"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-xhtb.3.6",
+      "depends_on_id": "mimid-xhtb.3",
+      "type": "parent-child",
+      "created_at": "2026-12-28T02:26:07.148957821Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-xhtb.3.6",
+      "depends_on_id": "mimid-xhtb.3.5",
+      "type": "blocks",
+      "created_at": "2026-12-28T02:26:14.620434492Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}

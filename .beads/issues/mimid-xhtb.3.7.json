@@ -1,0 +1,35 @@
+{
+  "id": "mimid-xhtb.3.7",
+  "title": "mimi-mls: a Commit survives a reload and is reached by the hub's echo",
+  "description": "Step 6 of mimid-xhtb.3's approved plan, and the test mimid-xhtb.10.3 could not write because no backend could then produce the state.\n\nBuild a Commit, reload the group from stored bytes alone, confirm it reports PendingCommit::EchoOnly, feed it the delivery service's echo of that same Commit, and confirm its epoch and epoch_authenticator agree with the other members'.\n\nThis is what makes decision mimid-1wgh.391 (echo-following, not rebuild-and-merge) true in mimid rather than only in emls, whose own restart.rs already asserts it for three members across both wire formats. It unblocks mimid-xhtb.10.2.\n\nThe assertion must be on agreement with other members, not on the reloaded member alone: a member that reaches some epoch by itself proves nothing, since the fault this guards against is a silent group split.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-28T02:26:07.269249624Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-28T02:26:07.269249624Z",
+  "labels": [
+    "architecture",
+    "human",
+    "mls"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-xhtb.3.7",
+      "depends_on_id": "mimid-xhtb.3",
+      "type": "parent-child",
+      "created_at": "2026-12-28T02:26:07.362628852Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-xhtb.3.7",
+      "depends_on_id": "mimid-xhtb.3.5",
+      "type": "blocks",
+      "created_at": "2026-12-28T02:26:14.982215609Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}
