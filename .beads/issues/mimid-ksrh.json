@@ -3,14 +3,12 @@
   "title": "Approve OpenMLS fork change for member-side SemiPrivateMessage sending",
   "description": "mimid-1wgh.4.79.3 needs an OpenMLS API that creates/sends a SemiPrivateMessage using the member's handshake ratchet, which is pub(crate) beside PrivateMessage. AGENTS.md requires Mark's explicit approval for each write to the openmls patch branch. Decide whether to expose a narrow send API in the fork (preferred), accept pre-verified handshakes, or leave sending blocked. This bead is only the approval/API decision; no write has been made.",
   "acceptance_criteria": "Mark approves a specific OpenMLS API and branch write, or explicitly leaves member-side sending blocked.",
+  "notes": "2026-12-29: answered by decision mimid-1wgh.402. No write to the\nopenmls patch branch. Member-side SemiPrivateMessage sending arrives\nwith the emls backend, whose registry already lets a wire format live\nin a separate crate; if it is wanted sooner, the way in is a general\nframe-handler extension point offered upstream, not a send function\nbeside PrivateMessage. mimid-1wgh.4.79.3 stays blocked meanwhile, and\nmimid sends PublicMessage handshakes, which protocol-07 line 1580\nallows.",
   "status": "open",
   "priority": 2,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-19T01:59:37.16599012Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-19T01:59:37.16599012Z",
-  "labels": [
-    "human"
-  ]
+  "updated_at": "2026-12-29T22:47:52.423328842Z"
 }
