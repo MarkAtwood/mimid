@@ -126,7 +126,7 @@ async fn an_explicit_revoke_sends_no_request_or_key_material() {
     assert!(matches!(
         refused,
         AgentError::NoKeyMaterial { ref code, request_error: None, .. }
-            if code == "NoConsentForThisRoom"
+            if code == "noConsentForThisRoom"
     ));
     assert_eq!(
         alice.provider_handle().requests(OpKind::FetchKeyMaterial),
@@ -145,7 +145,7 @@ async fn an_explicit_revoke_sends_no_request_or_key_material() {
     assert!(matches!(
         refused,
         AgentError::NoKeyMaterial { ref code, request_error: None, .. }
-            if code == "NoConsent"
+            if code == "noConsent"
     ));
     assert_eq!(
         alice.provider_handle().requests(OpKind::FetchKeyMaterial),

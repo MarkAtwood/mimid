@@ -413,15 +413,6 @@ impl AgentError {
         }
     }
 
-    /// A tls_codec error, which does not implement [`std::error::Error`]
-    /// in every version, as an encoding error.
-    pub(crate) fn tls(what: impl Into<String>, error: impl std::fmt::Debug) -> Self {
-        Self::Encoding {
-            what: what.into(),
-            source: format!("{error:?}").into(),
-        }
-    }
-
     pub(crate) fn malformed(what: impl Into<String>, detail: impl Into<String>) -> Self {
         Self::Malformed {
             what: what.into(),

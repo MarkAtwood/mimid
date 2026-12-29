@@ -37,7 +37,7 @@ impl From<MemoryError> for SyncError {
 impl From<BackendSetError<MemoryError>> for SyncError {
     fn from(e: BackendSetError<MemoryError>) -> Self {
         Self::Store(match e {
-            BackendSetError::SetError(e) => format!("{e:?}"),
+            BackendSetError::SetError(e) => e.to_string(),
             BackendSetError::Other(e) => e.to_string(),
             e => format!("{e}"),
         })

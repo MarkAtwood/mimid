@@ -237,10 +237,18 @@ fn a_response_that_fails_its_own_checks_is_refused() {
     assert!(detail.contains("external sender"), "{detail}");
 
     let garbage = answer(&honest);
-    assert!(matches!(
-        open_response(ROOM, &garbage.hpke_key, &[0x00, 0x01, 0x00]),
-        Err(FetchFailure::Undecodable(_))
-    ));
+    let undecodable = open_response(ROOM, &garbage.hpke_key, &[0x00, 0x01, 0x00]);
+    let Err(FetchFailure::Undecodable(error)) = undecodable else {
+        panic!("three bytes are not a GroupInfoResponse: {undecodable:?}");
+    };
+    // The codec's error is the source, not a string made from it, so a
+    // caller can recover the reason (decision mimid-1wgh.399).
+    assert!(
+        std::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<mimi_mls::tls_codec::Error>())
+            .is_some(),
+        "{error}"
+    );
     // Encrypted to another key.
     let (other_key, _) = HpkePrivateKey::generate().unwrap();
     assert!(matches!(

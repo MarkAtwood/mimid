@@ -63,7 +63,7 @@ pub struct VerifiedFrank {
 pub fn encode_abusive_message(message: &AbusiveMessage) -> Result<Vec<u8>, AgentError> {
     message
         .tls_serialize_detached()
-        .map_err(|e| AgentError::tls("an AbusiveMessage", e))
+        .map_err(|e| AgentError::encoding("an AbusiveMessage", e))
 }
 
 /// An AbusiveMessage back from [`encode_abusive_message`]'s bytes, decoded
@@ -74,7 +74,7 @@ pub fn encode_abusive_message(message: &AbusiveMessage) -> Result<Vec<u8>, Agent
 /// [`AgentError::Encoding`] if `bytes` are not one AbusiveMessage.
 pub fn decode_abusive_message(bytes: &[u8]) -> Result<AbusiveMessage, AgentError> {
     AbusiveMessage::tls_deserialize_exact(bytes)
-        .map_err(|e| AgentError::tls("a kept AbusiveMessage", e))
+        .map_err(|e| AgentError::encoding("a kept AbusiveMessage", e))
 }
 
 /// The TLS encoding of `message` (decision mimid-1wgh.60), for a caller
@@ -90,7 +90,7 @@ pub fn encode_unverified_message(
 ) -> Result<Vec<u8>, AgentError> {
     message
         .tls_serialize_detached()
-        .map_err(|e| AgentError::tls("an UnverifiedAbusiveMessage", e))
+        .map_err(|e| AgentError::encoding("an UnverifiedAbusiveMessage", e))
 }
 
 /// An UnverifiedAbusiveMessage back from [`encode_unverified_message`]'s
@@ -101,7 +101,7 @@ pub fn encode_unverified_message(
 /// [`AgentError::Encoding`] if `bytes` are not one UnverifiedAbusiveMessage.
 pub fn decode_unverified_message(bytes: &[u8]) -> Result<UnverifiedAbusiveMessage, AgentError> {
     UnverifiedAbusiveMessage::tls_deserialize_exact(bytes)
-        .map_err(|e| AgentError::tls("a kept UnverifiedAbusiveMessage", e))
+        .map_err(|e| AgentError::encoding("a kept UnverifiedAbusiveMessage", e))
 }
 
 /// Whether `member`'s room requires `frank_aad` in the Safe AAD.

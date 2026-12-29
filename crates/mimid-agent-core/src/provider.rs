@@ -1144,7 +1144,7 @@ impl Provider {
     pub async fn key_material(&self, request: &[u8]) -> Result<KeyMaterialResponse, AgentError> {
         const WHAT: &str = "KeyMaterial/fetch";
         let decoded = mimi_protocol::KeyMaterialRequest::tls_deserialize_exact(request)
-            .map_err(|e| AgentError::tls("own KeyMaterialRequest", e))?;
+            .map_err(|e| AgentError::encoding("own KeyMaterialRequest", e))?;
         let op = Op::FetchKeyMaterial {
             room: decoded.tbs().room_id.as_str().to_owned(),
             request: request.to_vec(),
@@ -1181,7 +1181,7 @@ impl Provider {
         const WHAT: &str = "Room/update";
         let bytes = request
             .tls_serialize_detached()
-            .map_err(|e| AgentError::tls("own UpdateRequest", e))?;
+            .map_err(|e| AgentError::encoding("own UpdateRequest", e))?;
         let op = Op::Update {
             room: room.to_owned(),
             request: bytes,
@@ -1269,7 +1269,7 @@ impl Provider {
         const WHAT: &str = "Room/send";
         let bytes = message
             .tls_serialize_detached()
-            .map_err(|e| AgentError::tls("own message", e))?;
+            .map_err(|e| AgentError::encoding("own message", e))?;
         let op = Op::Send {
             room: room.to_owned(),
             message: bytes,

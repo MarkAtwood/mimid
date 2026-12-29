@@ -136,7 +136,7 @@ pub(crate) fn open_response(
             ));
         }
         Err(e) => {
-            return Err(FetchFailure::Undecodable(AgentError::tls(
+            return Err(FetchFailure::Undecodable(AgentError::encoding(
                 "a GroupInfoResponse",
                 e,
             )));
@@ -192,7 +192,7 @@ pub(crate) fn verified(
         .tbe
         .group_info
         .tls_serialize_detached()
-        .map_err(|e| AgentError::tls("the GroupInfo", e))?;
+        .map_err(|e| AgentError::encoding("the GroupInfo", e))?;
     let group_info = [crate::agent::GROUP_INFO_HEADER.as_slice(), &group_info].concat();
     let GroupInfoDetails {
         group,
@@ -204,7 +204,7 @@ pub(crate) fn verified(
     let hub_sender = opened
         .hub_sender
         .tls_serialize_detached()
-        .map_err(|e| AgentError::tls("the hub_sender", e))?;
+        .map_err(|e| AgentError::encoding("the hub_sender", e))?;
     if !external_senders.contains(&hub_sender) {
         return Err(AgentError::malformed(
             "GroupInfo/fetch",

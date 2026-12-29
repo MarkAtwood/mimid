@@ -2999,7 +2999,7 @@ impl Agent {
                                 proposal_or_commit: MLSMessage::tls_deserialize_exact(
                                     &proposal[..],
                                 )
-                                .map_err(|e| AgentError::tls("own Update proposal", e))?,
+                                .map_err(|e| AgentError::encoding("own Update proposal", e))?,
                                 more_proposals: vec![],
                             },
                         };
@@ -3390,7 +3390,7 @@ impl Agent {
             .component(ROOM_METADATA)
             .map(RoomMetaData::tls_deserialize_exact)
             .transpose()
-            .map_err(|e| AgentError::tls("the room metadata", e))?
+            .map_err(|e| AgentError::encoding("the room metadata", e))?
             .ok_or_else(|| {
                 AgentError::Invalid(format!(
                     "{room} has no room metadata, so it has no subject to set"
@@ -4159,9 +4159,9 @@ impl Agent {
                 franking_signature_key: SignaturePublicKey::tls_deserialize_exact(
                     &franking_key[..],
                 )
-                .map_err(|e| AgentError::tls("the hub's signature key", e))?,
+                .map_err(|e| AgentError::encoding("the hub's signature key", e))?,
                 credential: Credential::tls_deserialize_exact(&franking_credential[..])
-                    .map_err(|e| AgentError::tls("the hub's credential", e))?,
+                    .map_err(|e| AgentError::encoding("the hub's credential", e))?,
             })?;
             vec![
                 // app_components: frank_aad, franking_agent,
@@ -5419,7 +5419,7 @@ impl Agent {
             .and(self.identity.did_webvh_code_points());
         let required = required_capabilities(did_webvh_room);
         let request_required = RequiredCapabilities::tls_deserialize_exact(&required)
-            .map_err(|e| AgentError::tls("own RequiredCapabilities", e))?;
+            .map_err(|e| AgentError::encoding("own RequiredCapabilities", e))?;
         // Before the KeyPackages are fetched, so a Commit that could not
         // be built uses up none of them, and before a consent request is
         // made: at the cap the automatic invitation is refused with no
@@ -5436,7 +5436,7 @@ impl Agent {
             InviteConsent::Refused(code) => {
                 return Err(AgentError::NoKeyMaterial {
                     user: user.to_owned(),
-                    code: format!("{code:?}"),
+                    code: code.name().to_owned(),
                     request_error: None,
                 });
             }
@@ -5460,14 +5460,14 @@ impl Agent {
                 }
                 return Err(AgentError::NoKeyMaterial {
                     user: user.to_owned(),
-                    code: format!("{:?}", response.user_status),
+                    code: response.user_status.name().to_owned(),
                     request_error,
                 });
             }
             code => {
                 return Err(AgentError::NoKeyMaterial {
                     user: user.to_owned(),
-                    code: format!("{code:?}"),
+                    code: code.name().to_owned(),
                     request_error,
                 });
             }
@@ -5478,7 +5478,7 @@ impl Agent {
             if let ClientKeyMaterial::Success { key_package, .. } = client {
                 let info = key_package
                     .verify(SystemTime::now())
-                    .map_err(|e| AgentError::tls("a KeyPackage does not verify", e))?;
+                    .map_err(|e| AgentError::encoding("a KeyPackage does not verify", e))?;
                 // In a did_webvh room the KeyPackage must also list the
                 // record component, which the request could not ask for
                 // (decision mimid-1wgh.4.81.36); one that does not could
@@ -8528,12 +8528,12 @@ impl Agent {
         let request = UpdateRequest {
             bundle: HandshakeBundle::Proposal {
                 proposal_or_commit: MLSMessage::tls_deserialize_exact(&remove[..])
-                    .map_err(|e| AgentError::tls("own Remove proposal", e))?,
+                    .map_err(|e| AgentError::encoding("own Remove proposal", e))?,
                 more_proposals: more
                     .iter()
                     .map(|bytes| MLSMessage::tls_deserialize_exact(&bytes[..]))
                     .collect::<Result<_, _>>()
-                    .map_err(|e| AgentError::tls("own proposal", e))?,
+                    .map_err(|e| AgentError::encoding("own proposal", e))?,
             },
         };
         Ok(request)
@@ -9470,7 +9470,7 @@ impl Agent {
                 messages: unfranked,
             }
             .to_extensions()
-            .map_err(|e| AgentError::tls("the unverified messages", e))?
+            .map_err(|e| AgentError::encoding("the unverified messages", e))?
         };
         encode(&AbuseReport {
             reporting_user: uri(&self.me, "this user")?,
@@ -10782,7 +10782,7 @@ impl Agent {
             .send(&self.identity, bytes, &safe_aad)
             .map_err(|e| AgentError::mls("encrypting", e))?;
         let message = MLSMessage::tls_deserialize_exact(&ciphertext[..])
-            .map_err(|e| AgentError::tls("own message", e))?;
+            .map_err(|e| AgentError::encoding("own message", e))?;
         self.provider.remember_sent(&message);
         self.state.sent = self.provider.sent_digests();
         let entry = outbox::insert(
@@ -10829,7 +10829,7 @@ impl Agent {
             .send(&self.identity, content, &safe_aad)
             .map_err(|e| AgentError::mls("encrypting", e))?;
         let message = MLSMessage::tls_deserialize_exact(&ciphertext[..])
-            .map_err(|e| AgentError::tls("own message", e))?;
+            .map_err(|e| AgentError::encoding("own message", e))?;
         self.provider.remember_sent(&message);
         self.state.sent = self.provider.sent_digests();
         outbox::set_wire(self.db(), entry.id, &ciphertext)
@@ -13637,7 +13637,7 @@ fn proposal_wires(entry: &outbox::Pending) -> Option<Vec<Vec<u8>>> {
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, AgentError> {
     value
         .tls_serialize_detached()
-        .map_err(|e| AgentError::tls("encoding", e))
+        .map_err(|e| AgentError::encoding("encoding", e))
 }
 
 fn identifier(uri: &str) -> Result<IdentifierUri, AgentError> {
@@ -13705,7 +13705,7 @@ fn participant_list_of(member: &Member) -> Result<ParticipantListData, AgentErro
             participants: vec![],
         }),
         Some(data) => ParticipantListData::tls_deserialize_exact(data)
-            .map_err(|e| AgentError::tls("the participant list", e)),
+            .map_err(|e| AgentError::encoding("the participant list", e)),
     }
 }
 
@@ -13783,7 +13783,7 @@ fn participants(member: &Member) -> Result<Vec<String>, AgentError> {
         return Ok(vec![]);
     };
     let list = ParticipantListData::tls_deserialize_exact(data)
-        .map_err(|e| AgentError::tls("the participant list", e))?;
+        .map_err(|e| AgentError::encoding("the participant list", e))?;
     Ok(list
         .participants
         .into_iter()
@@ -14286,7 +14286,7 @@ fn commit_request(bundle: &CommitBundle, tree: Option<&[u8]>) -> Result<UpdateRe
             let bare = w.strip_prefix(&WELCOME_HEADER).ok_or_else(|| {
                 AgentError::Invalid("the Welcome is not an mls_welcome".to_owned())
             })?;
-            Welcome::tls_deserialize_exact(bare).map_err(|e| AgentError::tls("own Welcome", e))
+            Welcome::tls_deserialize_exact(bare).map_err(|e| AgentError::encoding("own Welcome", e))
         })
         .transpose()?;
     let group_info = bundle
@@ -14296,15 +14296,15 @@ fn commit_request(bundle: &CommitBundle, tree: Option<&[u8]>) -> Result<UpdateRe
     Ok(UpdateRequest {
         bundle: HandshakeBundle::Commit {
             proposal_or_commit: MLSMessage::tls_deserialize_exact(&bundle.commit[..])
-                .map_err(|e| AgentError::tls("own Commit", e))?,
+                .map_err(|e| AgentError::encoding("own Commit", e))?,
             welcome,
             group_info_option: GroupInfoOption::Full {
                 group_info: GroupInfo::tls_deserialize_exact(group_info)
-                    .map_err(|e| AgentError::tls("own GroupInfo", e))?,
+                    .map_err(|e| AgentError::encoding("own GroupInfo", e))?,
             },
             ratchet_tree_option: match tree {
                 Some(tree) => RatchetTreeOption::full(tree)
-                    .map_err(|e| AgentError::tls("own ratchet tree", e))?,
+                    .map_err(|e| AgentError::encoding("own ratchet tree", e))?,
                 None => RatchetTreeOption::distribution_service(),
             },
         },
@@ -14334,14 +14334,14 @@ fn key_material_request(
         room_id: identifier(room)?,
         acceptable_ciphersuites: vec![
             CipherSuite::tls_deserialize_exact([0x00, 0x01])
-                .map_err(|e| AgentError::tls("cipher suite", e))?,
+                .map_err(|e| AgentError::encoding("cipher suite", e))?,
         ],
         required_capabilities: RequiredCapabilities::tls_deserialize_exact(required)
-            .map_err(|e| AgentError::tls("required capabilities", e))?,
+            .map_err(|e| AgentError::encoding("required capabilities", e))?,
         requester_signature_key: SignaturePublicKey::tls_deserialize_exact(&key)
-            .map_err(|e| AgentError::tls("the request key", e))?,
+            .map_err(|e| AgentError::encoding("the request key", e))?,
         requester_credential: Credential::tls_deserialize_exact(&credential)
-            .map_err(|e| AgentError::tls("the request credential", e))?,
+            .map_err(|e| AgentError::encoding("the request credential", e))?,
     }
     .sign(&pair)
     .map_err(|e| AgentError::encoding("signing the keyMaterial request", e))?;
@@ -14379,13 +14379,13 @@ fn group_info_request(
     let request = GroupInfoRequestTbs {
         protocol: Protocol::Mls10,
         cipher_suite: CipherSuite::tls_deserialize_exact([0x00, 0x01])
-            .map_err(|e| AgentError::tls("cipher suite", e))?,
+            .map_err(|e| AgentError::encoding("cipher suite", e))?,
         requesting_signature_key: SignaturePublicKey::tls_deserialize_exact(&key)
-            .map_err(|e| AgentError::tls("the request key", e))?,
+            .map_err(|e| AgentError::encoding("the request key", e))?,
         requesting_credential: Credential::tls_deserialize_exact(&credential)
-            .map_err(|e| AgentError::tls("the request credential", e))?,
+            .map_err(|e| AgentError::encoding("the request credential", e))?,
         group_info_public_key: HPKEPublicKey::tls_deserialize_exact(&hpke)
-            .map_err(|e| AgentError::tls("the groupInfoPublicKey", e))?,
+            .map_err(|e| AgentError::encoding("the groupInfoPublicKey", e))?,
         joining_code: None,
     }
     .sign(signer)
@@ -14423,8 +14423,8 @@ fn group_info_epoch(group_info: &[u8]) -> Result<u64, AgentError> {
         .get(4..)
         .ok_or_else(|| AgentError::malformed("GroupInfo/fetch", "a GroupInfo too short"))?;
     VLBytes::tls_deserialize(&mut rest)
-        .map_err(|e| AgentError::tls("the GroupInfo's group_id", e))?;
-    u64::tls_deserialize(&mut rest).map_err(|e| AgentError::tls("the GroupInfo's epoch", e))
+        .map_err(|e| AgentError::encoding("the GroupInfo's group_id", e))?;
+    u64::tls_deserialize(&mut rest).map_err(|e| AgentError::encoding("the GroupInfo's epoch", e))
 }
 
 /// The group ID of a TLS-encoded GroupInfo: RFC 9420 §12.4.3 GroupInfo
@@ -14437,7 +14437,7 @@ fn group_info_group_id(group_info: &[u8]) -> Result<Vec<u8>, AgentError> {
         .ok_or_else(|| AgentError::malformed("GroupInfo/fetch", "a GroupInfo too short"))?;
     VLBytes::tls_deserialize(&mut rest)
         .map(|id| id.as_slice().to_vec())
-        .map_err(|e| AgentError::tls("the GroupInfo's group_id", e))
+        .map_err(|e| AgentError::encoding("the GroupInfo's group_id", e))
 }
 
 /// Unpadded lowercase RFC 4648 §6 base32.
