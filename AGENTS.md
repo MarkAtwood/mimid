@@ -282,7 +282,14 @@ For each change, run the targeted checks: `cargo fmt --all --check`,
 `typos`, clippy and tests for the crates it touches, and
 `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features -p <crate>`
 for each touched crate on stable. A docs-only or bead-only change needs no
-build.
+build. A crate it touches is one that reads what changed, not only one
+whose files were edited: when a value crosses a crate boundary -- an
+error code, a log field name, a wire constant -- the crates downstream of
+it are touched too (2026-12-29, commit 2d2f1691 renamed
+`AgentError::NoKeyMaterial`'s code to the spec's name, was checked in the
+two crates it was edited in, and broke two `mimid-agent` IRC tests that
+read the old name). The gate catches this; the targeted checks are what
+stop a gate run being spent on it.
 
 Run the whole gate once on the combined batch before merging it to main,
 with no concurrent builds. If it fails, bisect or revert to the change
