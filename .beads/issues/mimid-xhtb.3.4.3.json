@@ -12,8 +12,7 @@
   "updated_at": "2026-12-28T19:59:40.632005764Z",
   "labels": [
     "architecture",
-    "mls",
-    "human"
+    "mls"
   ],
   "dependencies": [
     {
