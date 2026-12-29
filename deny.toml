@@ -27,13 +27,20 @@ all-features = true
 ignore = [
     # Applies: elliptic-curve 0.13.8 (p256/k256/p384/ecdsa, reached through
     # openmls_rust_crypto and hpke-rs-rust-crypto) does secret-scalar
-    # arithmetic with crypto-bigint 0.5.5. No compatible fix exists:
-    # elliptic-curve 0.13.8 requires crypto-bigint ^0.5 and the fixed
-    # release is 0.7.9. Revisit when the pinned OpenMLS/elliptic-curve
-    # stack moves.
+    # arithmetic with crypto-bigint 0.5.5. A fixed stack now exists:
+    # OpenMLS 0.10.0 was released 2026-12-22, and its openmls_rust_crypto
+    # 0.7.0 requires p256/p384 ^0.14 and hpke-rs ^0.8, which resolve
+    # elliptic-curve 0.14.x and crypto-bigint 0.7.x (the advisory patches
+    # >= 0.7.6). mimid cannot take it by a cargo update: the pinned
+    # provider is openmls_rust_crypto 0.6.0 from the fork, and OpenMLS
+    # 0.9.2 and 0.10.0 need versions of openmls_serialization_helpers that
+    # cannot share one lock file, so it is the whole migration or nothing.
+    # Tracked by mimid-mj94 (P1, the security path) and mimid-w2m2, which
+    # is blocked on it; decision mimid-1wgh.401. This ignore comes out in
+    # that migration, not before.
     {
         id = "RUSTSEC-2026-0387",
-        reason = "applies to secret-key EC arithmetic in the OpenMLS/HPKE stack; no compatible fix (elliptic-curve 0.13.8 requires crypto-bigint ^0.5, the fix is in 0.7.9)",
+        reason = "applies to secret-key EC arithmetic in the OpenMLS/HPKE stack; the fix needs the whole OpenMLS 0.10.0 migration (bead mimid-mj94), because the pinned openmls_rust_crypto 0.6.0 requires elliptic-curve 0.13.8 and so crypto-bigint ^0.5",
     },
 
     # The bundled SQLite is compiled (rusqlite and sqlx-sqlite both enable
@@ -60,6 +67,11 @@ ignore = [
     # pinned stable toolchain with no target-cpu or target_feature either.
     # A non-AVX-512 backend is used. Do not build with -C target-cpu=native
     # or target_feature=+avx512ifma,+avx512vl while 4.1.x remains.
+    # Three of the four roots of 4.1.3 go with mimid-mj94 and mimid-m1ka
+    # (openmls_basic_credential, openmls_rust_crypto, the mimid-server
+    # pin). The fourth, mls-rs-crypto-rustcrypto 0.22.1, is the
+    # independent-oracle dev-dependency and is in cargo deny's graph, so
+    # it would be the only reason left after both land.
     {
         id = "RUSTSEC-2026-0620",
         reason = "AVX-512 backend unused: 5.0.0 updated to fixed 5.1.0; 4.1.3 has no fixed release (advisory patches >=5.1.0) and is required by ed25519-dalek 2.2.0 and x25519-dalek 2.0.1 (OpenMLS, mls-rs, mimid-server); 4.1.3 enables AVX-512 only on nightly, and CI/Containerfile release builds set no AVX-512/native flags (RUSTFLAGS=-D warnings only)",
