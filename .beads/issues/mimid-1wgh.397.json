@@ -2,13 +2,15 @@
   "id": "mimid-1wgh.397",
   "title": "Each checkout builds into its own target directory",
   "description": "Each checkout builds into its own target directory, and nothing is added\nto the gate to police cargo's artifact layout.\n\nDecided 2026-12-29 by Mark, from bug mimid-0tcx: on 2026-12-24, 131 of\n4643 tests failed with ENOENT on fixtures that were present and\ngit-clean. strace showed the binary opening\n/data/tmp/opencode/mimid-ln78/crates/mimi-content/tests/fixtures/...:\nenv!(\"CARGO_MANIFEST_DIR\") is baked at compile time, so a test binary\nbuilt in a checkout that was later deleted keeps looking for that\ncheckout's files. Deleting the 453 such binaries freed 61 GiB and the\ntests passed.\n\nThe mechanism in mimid-0tcx's description was wrong in two of its three\npoints, corrected here before deciding. A clean two-file probe crate\nwith one dependency, built in a fresh target directory under cargo\n1.100.0, produced no target/debug/deps directory at all and put dunce's\nrlib at target/debug/build/dunce/\u003chash\u003e/out/libdunce-\u003chash\u003e.rlib. So:\n\n- Nothing removes deps/ to reclaim space. Cargo 1.100 never creates it.\n- build/*/out/ is not a build script's OUT_DIR being abused. In this\n  cargo it is the artifact directory, build script or not. nextest\n  resolves there because that is where cargo puts the binaries.\n\nWhat remains true is the third point, and it is the whole cause:\nseveral checkouts shared /data/PROJECT/mimid/target. Cargo's default is\nalready per-checkout, so the sharing was deliberate -- CARGO_TARGET_DIR\npointed at main's target to avoid recompiling per checkout.\n\nWhy no guard. The bug proposed that the gate refuse to run when a test\nbinary's baked CARGO_MANIFEST_DIR is not the workspace root. Such a\nguard must locate test binaries, which means encoding cargo's internal\ntarget layout -- and that layout just moved under us at 1.100. A guard\nwritten against deps/ would now find nothing and pass silently, which\nis the failure mode it exists to prevent. It was also headed for the\nwrong crate: AGENTS.md scopes mimid-test-rules to reading the sources\nunder crates/ and forbids it to build or run the code it reads.\n\nWhy per-checkout costs little. RUSTC_WRAPPER=sccache is already in use\nhere (SCCACHE_BASEDIRS is set), and sccache shares compilation results\nacross checkouts without sharing the target directory. The compile-time\nsaving that motivated the sharing is available safely; only disk is\nspent, which the target-dir-exhaust cleaning routine already handles.\n\nConsequence: never point CARGO_TARGET_DIR at another checkout's tree. A\nworktree either takes cargo's default or gets a target directory named\nfor itself (the xhtb-emls worktree uses\n/home/mark/Cache/mimid-xhtb-emls-target). If a cheap check is ever\nwanted, assert that -- a cargo-supported interface -- and not cargo's\ninternal layout.",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-29T17:31:09.420090089Z",
   "created_by": "claude-code/6ef004e3",
-  "updated_at": "2026-12-29T17:31:09.420090089Z",
+  "updated_at": "2026-12-29T17:31:13.102657854Z",
+  "closed_at": "2026-12-29T17:31:13.102657854Z",
+  "close_reason": "Decided 2026-12-29: per-checkout target directories, no layout guard.",
   "labels": [
     "decision"
   ],
