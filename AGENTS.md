@@ -258,7 +258,18 @@ mimid ships no UI of its own (decision mimid-1wgh.38). Any standard JMAP Chat cl
   history of the patch, no closing moral, no advocacy. The rules and
   their examples are in `docs/commit-messages.md`.
 - **Push only with Mark's explicit OK.** If a push is rejected, stop and report it. Never `pull --rebase`, reset or force-push.
-- **When running unattended,** turn an open question into a bead labelled `human` instead of blocking on it.
+- **When running unattended,** turn an open question into a bead
+  labelled `human` instead of blocking on it. The label means one
+  thing: this bead's notes hold a question only Mark can answer, and
+  work on it stops until he does. One bead, one question, in the
+  notes. It is never inherited -- `bd create --parent` copies the
+  parent's labels, so strip it from a new sub-issue that has no
+  question of its own. It comes off in the change that records the
+  answer, normally the one that files the decision bead (2026-12-29,
+  bead mimid-haul: eleven sub-issues of the emls port carried it by
+  inheritance, two of them after Mark had already decided them, so an
+  agent picking work by the label would have blocked on all eleven or
+  learnt to ignore it).
 
 ## Email and mailing lists
 
