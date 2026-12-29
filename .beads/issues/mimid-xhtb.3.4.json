@@ -2,13 +2,14 @@
   "id": "mimid-xhtb.3.4",
   "title": "mimi-mls: MlsObserver over emls",
   "description": "Step 4, first half, of mimid-xhtb.3's approved plan. The plan names the order: MlsObserver, then MlsMember.\n\nThe observer first because it is the smaller seam and needs no pending-Commit state: it follows a group it is not a member of, so getting it right proves the state and codec work under this backend before the member's secrets are involved.\n\nAsk before any write to ../emls.",
+  "notes": "2026-12-29: unblocked by the emls pin bump. crates/mimi-mls/Cargo.toml\nnow pins emls, emls-codec and emls-extensions at =0.4.0 (was =0.3.0).\n\nThis bead needs it. emls-extensions 0.4.0 is the first release with\n`pub trait ComponentRules` (crates/emls-extensions/src/lib.rs:453 at\ntag v0.4.0; zero occurrences at v0.3.0), which is what decision\nmimid-1wgh.392 has mimid implement and register per group. Against the\nold pin the decision was unimplementable, and nothing said so.\n\nemls's own 0.4.0 changelog gives the same reason the decision does: the\nrules are registered for a group rather than passed per operation\nbecause a component's new state goes into the next GroupContext, which\nfeeds the key schedule and the confirmation tag, so two members that\ncompute different bytes for one AppDataUpdate derive different epoch\nsecrets and the group splits.",
   "status": "open",
   "priority": 3,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-28T02:26:06.573440385Z",
   "created_by": "claude-code/6ef004e3",
-  "updated_at": "2026-12-28T02:26:06.573440385Z",
+  "updated_at": "2026-12-29T21:19:04.413283093Z",
   "labels": [
     "architecture",
     "mls"
