@@ -21,6 +21,14 @@
       "created_at": "2026-12-29T17:46:51.571236128Z",
       "created_by": "claude-code/6ef004e3",
       "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-hehk.356",
+      "depends_on_id": "mimid-hehk.211",
+      "type": "blocks",
+      "created_at": "2026-12-29T17:46:56.28267696Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
     }
   ]
 }
