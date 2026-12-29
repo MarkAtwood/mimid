@@ -1,3 +1,4 @@
 {"id":"01a2c2e9-187c-7ea3-9d08-a3acb7124a80","issue_id":"mimid-1wgh.398","event_type":"created","actor":"claude-code/6ef004e3","old_value":"","new_value":"","created_at":"2026-12-29T17:46:25.788959934Z"}
 {"id":"01a2c2e9-27c7-7c68-8eb1-0e6a0fee0607","issue_id":"mimid-1wgh.398","event_type":"label_added","actor":"claude-code/6ef004e3","comment":"Added label: decision","created_at":"2026-12-29T17:46:29.70381429Z"}
 {"id":"01a2c2e9-28b4-7707-848e-27e80e5a9fb9","issue_id":"mimid-1wgh.398","event_type":"label_added","actor":"claude-code/6ef004e3","comment":"Added label: logging","created_at":"2026-12-29T17:46:29.940462861Z"}
+{"id":"01a2c2e9-2a04-7de2-b4fa-424aff455d20","issue_id":"mimid-1wgh.398","event_type":"closed","actor":"claude-code/6ef004e3","old_value":"","new_value":"Decided 2026-12-29: peer=domain, remote=address, room_id everywhere, retry_after_s and retry_in_ms.","created_at":"2026-12-29T17:46:30.276910528Z"}
