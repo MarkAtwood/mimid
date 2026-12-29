@@ -321,7 +321,9 @@ async fn alice_on_a_hosts_and_bob_on_b_joins() {
     says(&mut bi, BOB_MASK, &mut ai, "#x", "zurück").await;
 
     // deny: bob's provider refuses alice his KeyPackages from now on, so
-    // her invite to a new room fails at a.example with NoConsent.
+    // her invite to a new room fails at a.example with noConsent, the
+    // spec's name for the code (protocol-07 §5.2; decision
+    // mimid-1wgh.399).
     bi.send(&format!("PRIVMSG *mimid :deny {ALICE_NICK}")).await;
     let denied = bi.until_command("NOTICE").await;
     assert!(
@@ -333,7 +335,7 @@ async fn alice_on_a_hosts_and_bob_on_b_joins() {
     joined(&mut ai, ALICE_MASK, "#w").await;
     ai.send(&format!("INVITE {BOB_NICK} #w")).await;
     let refused = ai.until_command("NOTICE").await;
-    assert!(refused.text().contains("NoConsent"), "{}", refused.raw);
+    assert!(refused.text().contains("noConsent"), "{}", refused.raw);
     let later = bi.sync().await;
     assert!(!later.iter().any(|m| m.command == "INVITE"), "{later:#?}");
 

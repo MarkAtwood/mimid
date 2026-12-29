@@ -1133,7 +1133,9 @@ async fn invites_and_consent_from_irc() {
     joined(&mut a, ALICE_MASK, "#three").await;
     a.send(&format!("INVITE {BOB} #three")).await;
     let refused = a.until_command("NOTICE").await;
-    assert!(refused.text().contains("NoConsent"), "{}", refused.raw);
+    // The code is the spec's name, not the Rust variant's
+    // (protocol-07 §5.2; decision mimid-1wgh.399).
+    assert!(refused.text().contains("noConsent"), "{}", refused.raw);
     assert!(
         !a.seen
             .iter()
