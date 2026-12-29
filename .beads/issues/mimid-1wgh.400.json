@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.400",
+  "title": "The human label: one question, never inherited, off with the answer",
+  "description": "Decided 2026-12-29 by Mark, from bead mimid-haul. The three clauses\nare in AGENTS.md beside the rule they qualify.\n\nThe label `human` means one thing: this bead's notes hold a question\nonly Mark can answer, and work on it stops until he does. One bead,\none question, written in the notes.\n\n1. It is never inherited. `bd create --parent` copies the parent's\n   labels at creation, so a new sub-issue has `human` stripped unless\n   it has a question of its own.\n2. It comes off in the change that records the answer, normally the\n   one that files the decision bead.\n\nWhy, with the evidence:\n\n- The copying is the tool's, not an author's slip, and it will recur.\n  Proved by timestamps: mimid-xhtb.11.5 had `human` added at\n  2026-12-28T20:22:50, and its three children were created at\n  20:23:01 already carrying architecture, human, mls, with\n  created_at == updated_at. They were filed asking for `mls` alone.\n- The parents no longer carry it. mimid-xhtb.3 and mimid-xhtb.11 are\n  architecture, mls: the parent was cleaned and eleven children were\n  left flagged, so the signal pointed at the beads that least needed\n  it.\n- Two of the eleven were flagged and already decided:\n  mimid-xhtb.11.3.1 by decision mimid-1wgh.395, and mimid-xhtb.3.4.3\n  by mimid-1wgh.392, which is the ComponentRules question Mark had\n  settled two days before.\n\nA label every bead in an epic carries cannot mean \"stop and ask\": an\nagent picking work by it blocks on all of them or learns to ignore it,\nand ignoring it is worse than not having it.\n\nRejected: dropping the label entirely. Bead mimid-haul's own evidence\nis that what flagged mimid-xhtb.3.4.1 was releasing the claim and\nwriting the question into the notes, not the label. But `bd list\n--label human` is the only query for \"waiting on Mark\", and the list\nof ten this decision leaves behind was built with it.\n\nDone with the decision: `human` stripped from the eleven sub-issues of\nmimid-xhtb.3 and mimid-xhtb.11 (.3.4, .3.4.3, .3.5, .3.6, .3.6.1,\n.3.7, .11.3.1, .11.5, .11.5.1, .11.5.2, .11.5.3), none of which holds\nan open question. Ten beads keep it: mimid-1wgh.46.15, mimid-b26j,\nmimid-haul, mimid-ksrh, mimid-692n.3, mimid-f9x4, mimid-g3br.1, .2,\n.3, and mimid-hehk.215.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-29T18:41:34.605463806Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-29T18:41:34.605463806Z",
+  "labels": [
+    "decision"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.400",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-29T18:41:34.67699183Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}
