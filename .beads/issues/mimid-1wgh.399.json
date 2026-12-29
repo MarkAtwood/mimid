@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.399",
+  "title": "Delete AgentError::tls; a codec error is kept as a source",
+  "description": "Decided 2026-12-29 by Mark, closing part 2 of review bead\nmimid-hehk.187.\n\nAgentError::tls is deleted. Its 39 call sites call AgentError::encoding\ninstead.\n\nWhat it was:\n\n    pub(crate) fn tls(what: impl Into\u003cString\u003e, error: impl Debug) -\u003e Self {\n        Self::Encoding { what: what.into(), source: format!(\"{error:?}\").into() }\n    }\n\nIt boxed a String as the error's source, so with_causes walked a chain\nthat was already dead at the first link, and the codec's error could\nnot be recovered by a caller.\n\nMeasured, not assumed: tls_codec 0.5.0 DOES implement\nstd::error::Error (lib.rs:108, gated #[cfg(feature = \"std\")]; the\ncrate's default = [\"std\"] and mimid does not disable defaults), and\nits Error enum carries only String and u64, so it is Send + Sync +\n'static. The constructor's doc comment said it \"does not implement\nstd::error::Error in every version\"; the workspace pins \"=0.5.0\", so\nevery version is one version, and that one does. The comment goes with\nthe function.\n\nWhy delete rather than fix in place: changing the parameter from\n`impl Debug` to `impl Into\u003cSource\u003e` leaves every call site compiling\nunchanged, but then `tls` is byte-for-byte `encoding`. Two\nconstructors doing one thing is worse than one, and `what` at each\ncall site already says what was being decoded.\n\nStated plainly before deciding, and Mark decided anyway: the logged\ntext does not change. tls_codec's Display is literally\nwrite_fmt(\"{self:?}\"), so Display and Debug render the same bytes, and\nnothing downcasts the source today. The gain is structural -- the\nsource becomes a typed value that downcast_ref::\u003ctls_codec::Error\u003e()\ncan reach and that `error = \u0026e as \u0026dyn Error` carries as a real chain\n-- and the change is a deletion, one mechanical rename, proved by the\ngate.\n\nTwo other things in part 2, both folded into the same change:\n\n- Three sites in mimid-agent-core/src/agent.rs (5439, 5463, 5470) put\n  format!(\"{code:?}\") into AgentError::NoKeyMaterial { code }, whose\n  Display is \"keyMaterial for {user}: {code}\". The value is a\n  KeyMaterialUserCode, which already has .name() (mimi-protocol\n  key_material.rs:313, added by part 1's own preceding commit). A user\n  read the Rust Debug name NoConsentForThisRoom where protocol-07 §5.2\n  says noConsentForThisRoom. Nothing compares the field, so this is\n  wrong text rather than the silent drift part 1 fixed, but it is the\n  same class of mistake.\n- mimid-agent-jmap/src/sync.rs:40 Debug-formats a MemoryError that the\n  From\u003cMemoryError\u003e impl ten lines above renders with to_string().\n  It becomes {e}.\n\nNOT changed: mimid-agent-core/src/agent.rs:13644's {uri:?}. It\nDebug-quotes the URI the user got wrong, and showing a rejected\nstring's exact bytes, quotes and all, is the point.\n\nThe remaining {e:?} sites hold tls_codec errors and are left alone:\nwith Display equal to Debug the rewrite would be a diff with no\neffect, and after this change the error is a real source anyway.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-29T18:27:56.116436413Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-29T18:27:56.116436413Z",
+  "labels": [
+    "decision"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.399",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-29T18:27:56.184568733Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}
