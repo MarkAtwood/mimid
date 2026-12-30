@@ -1,0 +1,25 @@
+{
+  "id": "mimid-hehk.215.1",
+  "title": "The reload's success line is drivable in a loop and has no window",
+  "description": "Found while landing decision mimid-1wgh.404, which made the agent and\nmimid-irc log one named line per reload condition, carrying `asked_by`.\n\nThe refusal of each is rate limited: `agent_config_reload_refused` and\n`irc_config_reload_refused` go through `Refusal::count`, because, as\ndocs/agent.md puts it, an IRC client \"can provoke [it] as fast as it\ncan send REHASH\". The success line has no such window.\n\nIt is drivable by the same loop. `Config::changes_against` reports a\nsetting the running daemon cannot take on every reload until the daemon\nis started again -- reload.rs's own module rustdoc says so, deliberately,\nso that each REHASH says again that the file is ahead of the process --\nso `needs_restart` stays non-empty and every REHASH writes an INFO. On\nthe agent, a `[tls]` source that stays on this machine also pushes\n`[tls] certificate` into `applied` on every reload, so `applied` is\nnon-empty every time too.\n\nThe guard that is there -- silence when the file matches the settings in\nuse -- bounds the quiet case only.\n\nWHY IT IS NOT FIXED IN PLACE\n\n`mimid-telemetry`'s window is `refusals`, by its own name and contract:\nevery event in it is counted into the `mimid.refusals` metric by\n`event`. Putting a successful reload there would count a success as a\nrefusal. Bounding this line properly means a window in that crate that\nis not a refusal, which is a change to a crate the whole workspace\nreads and a decision about what that metric means.\n\nThe same shape as the `abuse_report_policy_unusable` finding in this\nbead's notes, which was split out for the same reason.\n\nWHAT TO DECIDE\n\nWhether `mimid-telemetry` grows a general per-event window beside\n`Refusal`, with its own metric or none, or whether the reload success\nline goes back to DEBUG on the REHASH path only. The second is cheap\nand loses the operator's record of what changed on the path a person\nactually uses.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-30T03:51:29.151409601Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-30T03:51:29.151409601Z",
+  "labels": [
+    "logging"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.215.1",
+      "depends_on_id": "mimid-hehk.215",
+      "type": "parent-child",
+      "created_at": "2026-12-30T03:51:29.215426429Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}
