@@ -1,0 +1,23 @@
+{
+  "id": "mimid-b26j.1",
+  "title": "Shared generator, JS harness and wire-semantics test for the second wave",
+  "description": "The generator, harness and wire-semantics work the three buildable\nsecond-wave packs all need, landed once so that no two agents edit\ncrates/mimid-agent-irc/src/client_pack.rs at the same time. The plan\n(mimid-b26j's design field, approved as decision mimid-1wgh.403) says\nthese additions \"land before or with the first pack and are reused by\nthe others\"; this bead is that \"before\".\n\nSCOPE\n\n- Extend client_pack.rs artifacts() with the new generated paths:\n  halloy/aliases.toml, halloy/COMMANDS.md, thelounge/verbs.json\n  (byte-identical to root verbs.json). HexChat needs no new table: it\n  installs root verbs.json as addons/mimi_verbs.json. textual/mimi.sh\n  waits for mimid-b26j.5.\n- Update client_pack.rs's rustdoc, which names only the first-wave\n  packs, without changing any verb's class.\n- Update generated_artifacts_are_deterministic and the conformance\n  tests for the new paths. `cargo run -p mimid-agent-irc --example\n  client_packs [-- --check]` stays the only regeneration path.\n- Add clients/irc/harness/sent_lines.js, mirroring the existing Python\n  and Perl builders and service-reply extractor, and extend the shared\n  harness conformance test.\n- Add crates/mimid-agent-irc/tests/client_pack_wire_semantics.rs:\n  line::parse fixtures for MIMID, PRIVMSG and SQUERY plus an\n  after_words check, so no README can claim that exact MIMID wire bytes\n  are exact free text at the service. They are not: line.rs parses\n  space-separated MIMID parameters and command.rs rejoins them with\n  single spaces, so `MIMID burn #chan hello  world` reaches the service\n  as `burn #chan hello world`.\n\nNOT IN SCOPE\n\nAny client pack's own files, and the clients/irc/README.md and\ndocs/agent.md paragraphs that name the packs: those land with the packs\nthat exist, under mimid-b26j.2 to .5.\n",
+  "design": "The plan is mimid-b26j's design field, sections SHARED SHAPE AND\nNON-GOALS and SHARED DOCS AND ACCEPTANCE. Decision mimid-1wgh.403\napproved it on 2026-12-29.\n\nThis bead exists because the plan warns \"do not let two agents edit\nclient_pack.rs concurrently\", and all three buildable packs extend it.\nIt is the only sub-issue the plan did not itself list; the decision\nbead records why it was added.\n\nAcceptance: `cargo run -p mimid-agent-irc --example client_packs --\n--check` is clean, the harness conformance test covers the JS builder\nas it covers the Python and Perl ones, and\nclient_pack_wire_semantics.rs fails if line.rs or command.rs ever stops\nrejoining MIMID parameters with single spaces.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-30T03:40:02.640134986Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-30T03:40:02.640134986Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-b26j.1",
+      "depends_on_id": "mimid-b26j",
+      "type": "parent-child",
+      "created_at": "2026-12-30T03:40:02.704113053Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}

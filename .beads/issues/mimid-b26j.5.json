@@ -1,0 +1,27 @@
+{
+  "id": "mimid-b26j.5",
+  "title": "Textual client pack: POSIX shell /mimi script, held for a Mac",
+  "description": "The Textual pack: a single executable POSIX /bin/sh script installed as\nthe command /mimi. No compiled AppleScript, no plugin, no sibling data\nfile.\n\nHELD BACK FROM THE FIRST THREE PACKS. Textual is macOS-only -- the\nplan's own citations are Sources/App/Classes/IRC/IRCClient.m,\nAppleScript and componentsSeparatedByCharactersInSet -- and the\ndevelopment machine is Linux. Decision mimid-1wgh.403 approved the\nmechanism but split this client out, because the plan's required\nreal-client verification cannot be met here, and because Textual is the\nclient whose behaviour the plan is least sure about: its whitespace\nhandling is derived entirely from reading Objective-C and Apple's\ndocumentation, and the independent review already corrected one wrong\npremise about exactly that. The first wave's real-client run found a\ngenuine bug in the irssi pack, so the step is not ceremony.\n\nARTIFACTS\n\nGenerated executable clients/irc/textual/mimi.sh, hand-written\nREADME.md, clients/irc/textual/tests/test_mimi.py; Rust wrapper\ncrates/mimid-agent-irc/tests/textual_pack.rs. textual/mimi.sh joins\nclient_pack.rs artifacts() when this bead starts.\n\nMECHANISM\n\nTextual passes the destination as $1 and then\ncomponentsSeparatedByCharactersInSet:whitespaceCharacterSet of the\nrest, which keeps empty fields between adjacent separators. The script\nshifts off the destination, validates $1 against the generated case\nallowlist, sets IFS=' ' and uses command=\"$*\", so runs of spaces\nsurvive. Do not replace $* with a loop that discards empty fields. It\nemits exactly one line, `/quote MIMID \u003cverb\u003e[ \u003cargs\u003e]`, with printf,\nnever eval. CR and LF are refused so the output cannot become a second\nTextual command.\n\nTHE LIMITS THE README STATES AND THE TESTS PROVE\n\nTabs and other separator characters become spaces; Textual trims the\nscript's result, so outer whitespace is lost; only AppleScript sees the\noriginal inputString. There is no receive hook, so there is no NOTICE\ninterception: recommend /query *mimid. `/quote MIMID ...` is the\nbyte-exact raw wire form; `/msg *mimid ...` is the exact-free-text\npath, subject to the real run confirming Textual's /msg keeps the\ntrailing text.\n\nOffline the Python suite executes the real file (catching a lost\nexecutable bit), models Textual's split before exec by passing empty\nargv fields, and models its trim on the result before comparing. The\nRust wrapper asserts the executable bit on Unix, because\n`client_packs --check` compares bytes and not mode.\n\nREAL-CLIENT RUN (required before this bead closes, and the reason it\nis blocked)\n\nTextual 7.2.11 on macOS 12 or later: the actual script directory for\nthe distribution in use, discovery and reload, `setup generic \u003cdevice\u003e`\n(the setup CLI has no textual target), exact bytes through a loopback\nproxy, repeated spaces and tab normalisation, local refusal, native\nNOTICE placement with and without /query *mimid, and update and\nremoval.\n",
+  "design": "The plan is mimid-b26j's design field, section CLIENT 2 -- TEXTUAL,\nwith SHARED SHAPE AND NON-GOALS and SHARED DOCS AND ACCEPTANCE.\nDecision mimid-1wgh.403 approved the mechanism and split this client\nout of the wave on 2026-12-29.\n\nBlocked on mimid-b26j.1 for the shared generator and harness, and on\nan answer to the question in the notes.\n\nTextual is commercial macOS software. The plan's current-docs reading\nsays the docs deliberately point at historical paths and tell the\nreader to check the installed version, so the actual script directory\nfor the standalone and Mac App Store copies is a factual unknown until\nsomeone installs it. Textual 8 is not the target.\n",
+  "notes": "QUESTION FOR MARK (label: human)\n\nIs there a Mac with Textual 7.2.11 available to run this pack's\nreal-client verification, now or later?\n\nIf yes, this bead proceeds once mimid-b26j.1 lands and the run happens\non that machine.\n\nIf no, say whether to drop the Textual pack from the second wave or to\nship it with its README marked \"real-client verification pending\". The\nplan's own rules allow the second, but decision mimid-1wgh.403 declined\nit unasked, because it drops the standard the first wave set at the one\nclient where the offline tests are weakest, and nothing would later\nforce the run.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-30T03:41:14.710900947Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-30T03:41:14.710900947Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-b26j.5",
+      "depends_on_id": "mimid-b26j",
+      "type": "parent-child",
+      "created_at": "2026-12-30T03:41:14.782739431Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}
