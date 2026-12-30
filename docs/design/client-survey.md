@@ -674,7 +674,10 @@ mimid-qqtk (store groundwork).
 - Zulip Flutter's handling of cleartext to localhost; FluffyChat's
   network security config.
 - Textual v7 as shipped; The Lounge's full cap list (irc-framework not
-  read).
+  read). Still open: the pack work of 2026-12-30 (bead mimid-b26j.4)
+  read the pinned irc-framework's `rawString` argument handling and The
+  Lounge's `raw.ts` and plugin API, which is what the plugin depends
+  on, but not its capability list.
 - Install counts: Play tiers fetched once; Conversations' figure is a
   third-party estimate; most others are repository stars.
 - Every line count is an estimate, compared with mimid-agent-irc and,
