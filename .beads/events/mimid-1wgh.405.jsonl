@@ -1,0 +1,2 @@
+{"id":"01a2c850-1b7d-7dee-a55f-65dc7ee40e90","issue_id":"mimid-1wgh.405","event_type":"created","actor":"claude-code/6ef004e3","old_value":"","new_value":"","created_at":"2026-12-30T18:57:02.845913471Z"}
+{"id":"01a2c850-353a-7c2c-b834-c2accff27170","issue_id":"mimid-1wgh.405","event_type":"closed","actor":"claude-code/6ef004e3","old_value":"","new_value":"Decided with Mark, 2026-12-30: mimid parses MIMI's wire format, emls parses MLS structures. Supersedes .394, .395 and .396.","created_at":"2026-12-30T18:57:09.43479942Z"}
