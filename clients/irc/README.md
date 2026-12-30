@@ -18,10 +18,23 @@ clients/irc/
   irssi/README.md            irssi installation and tests
   goguma/README.md           the config-only pack
   goguma/COMMANDS.md         its generated command card
+  halloy/aliases.toml        Halloy's generated aliases, to merge
+  halloy/COMMANDS.md         its generated command card
+  thelounge/verbs.json       the catalogue again, for the packaged plugin
   harness/sent_lines.py      exact sent-line assertions for Python tests
   harness/MIMI/Test/SentLines.pm
                              the same helper for Perl tests
+  harness/sent_lines.js      the same helper for Node tests
 ```
+
+The `halloy/` and `thelounge/` tables are the shared half of the second
+wave of packs (epic mimid-b26j): the generator writes them, and the
+loaders, README files and tests that use them land with each client's
+own bead. Until then those two directories are tables with no pack
+around them, and no client is expected to install from them. HexChat,
+whose pack is also in that wave, needs no table of its own: it installs
+`verbs.json` as `addons/mimi_verbs.json`, because HexChat autoloads
+every `.py` in that directory.
 
 The client-specific loaders and their README files are the WeeChat, irssi
 and Goguma packs. They install alongside the generated table they read;
@@ -59,7 +72,7 @@ IRC or accepting a line that is nearly right.
 ## Regeneration
 
 The catalogue lives in `mimid-agent-irc/src/client_pack.rs`. From a
-repository checkout, regenerate all four artifacts with:
+repository checkout, regenerate every artifact with:
 
 ```sh
 cargo run -p mimid-agent-irc --example client_packs

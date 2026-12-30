@@ -1,7 +1,9 @@
 //! The IRC client packs' shared command catalogue and generated tables.
 //!
 //! Every word in [`mimid_agent_store::service::VERBS`] is classified for
-//! the WeeChat, irssi and Goguma packs (epic mimid-1wgh.138.29). Only
+//! the WeeChat, irssi and Goguma packs (epic mimid-1wgh.138.29) and for
+//! the second wave's HexChat, Halloy and The Lounge packs (epic
+//! mimid-b26j; decision mimid-1wgh.403). Only
 //! [`Class::Common`] entries are emitted into the installable tables.
 //! [`Class::Secret`] commands answer with key material, [`Class::Media`]
 //! commands drive a real-time media stack, [`Class::Operator`] commands
@@ -9,9 +11,13 @@
 //! IRC transport mechanisms rather than MIMI service aliases.
 //!
 //! The catalogue is the single source of `clients/irc/verbs.json`, the
-//! Python and Perl command tables and Goguma's command card. The
+//! Python and Perl command tables, Goguma's and Halloy's command cards,
+//! Halloy's aliases and The Lounge's packaged copy of the JSON. The
 //! `client_packs` example writes them; it is never run by Cargo. The
-//! committed files are installable without a Rust toolchain.
+//! committed files are installable without a Rust toolchain. HexChat
+//! needs no table of its own: it installs `verbs.json` under the name
+//! `addons/mimi_verbs.json`, because HexChat autoloads every `.py` in
+//! that directory.
 //!
 //! # Limitations
 //!
@@ -477,7 +483,141 @@ pub fn artifacts() -> Vec<Artifact> {
             path: "goguma/COMMANDS.md",
             contents: goguma_artifact(),
         },
+        Artifact {
+            path: "halloy/aliases.toml",
+            contents: halloy_aliases_artifact(),
+        },
+        Artifact {
+            path: "halloy/COMMANDS.md",
+            contents: halloy_commands_artifact(),
+        },
+        // Byte-identical to `verbs.json`, inside the installable
+        // package: The Lounge loads the plugin from its own directory,
+        // so the table has to travel with it. A conformance test
+        // compares the two.
+        Artifact {
+            path: "thelounge/verbs.json",
+            contents: json_artifact(),
+        },
     ]
+}
+
+/// What a verb's usage line says about its first argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstArgument {
+    /// `rooms`: the verb takes none.
+    Absent,
+    /// `catalogue [<text>]`: the verb may be sent bare or with text.
+    Optional,
+    /// `ban <room> <user> [<expiry>]`: it needs at least one.
+    Required,
+}
+
+/// Which of the three `entry`'s usage line describes.
+///
+/// A usage line always begins with the verb; what follows it is empty,
+/// starts with `[` for an optional argument, or names a required one.
+fn first_argument(entry: &Verb) -> FirstArgument {
+    let rest = entry
+        .usage
+        .strip_prefix(entry.name)
+        .unwrap_or_default()
+        .trim();
+    match rest.chars().next() {
+        None => FirstArgument::Absent,
+        Some('[') => FirstArgument::Optional,
+        Some(_) => FirstArgument::Required,
+    }
+}
+
+/// The alias name and body for each form a verb gets in Halloy.
+///
+/// Halloy's `$1-` requires at least one word and sends nothing without
+/// it, and an alias with no placeholder drops whatever is typed after
+/// it. A verb whose first argument is optional therefore needs both
+/// forms, rather than one that silently loses arguments or one that a
+/// `$1?-` empty expansion would leave a trailing space on the wire.
+fn halloy_forms(entry: &Verb) -> Vec<(String, String)> {
+    let bare = (
+        format!("mimi-{}", entry.name),
+        format!("/raw MIMID {}", entry.name),
+    );
+    let with_arguments = (
+        format!("mimi-{}", entry.name),
+        format!("/raw MIMID {} $1-", entry.name),
+    );
+    match first_argument(entry) {
+        FirstArgument::Absent => vec![bare],
+        FirstArgument::Required => vec![with_arguments],
+        FirstArgument::Optional => vec![
+            with_arguments,
+            (
+                format!("mimi-{}-all", entry.name),
+                format!("/raw MIMID {}", entry.name),
+            ),
+        ],
+    }
+}
+
+fn halloy_aliases_artifact() -> String {
+    let mut out = format!(
+        "# MIMI aliases for Halloy\n\
+         #\n\
+         # {GENERATED}\n\
+         #\n\
+         # Merge the marked entries into your own\n\
+         # `[buffer.commands.aliases]`; do not add a second copy of the\n\
+         # table. Update replaces the marked entries and uninstall\n\
+         # removes only them, so unrelated aliases survive.\n\
+         #\n\
+         # Halloy aliases are global, not per-server: one typed in\n\
+         # another server's buffer is sent to that server. Use them in\n\
+         # the mimid buffer. See README.md.\n\
+         \n\
+         [buffer.commands.aliases]\n\
+         # BEGIN MIMID PACK\n"
+    );
+    for entry in common() {
+        for (name, body) in halloy_forms(entry) {
+            out.push_str(&format!("{name} = {}\n", json_string(&body)));
+        }
+    }
+    out.push_str("# END MIMID PACK\n");
+    out
+}
+
+fn halloy_commands_artifact() -> String {
+    let mut out = format!(
+        "# MIMI command card for Halloy\n\n{GENERATED}\n\n\
+         Common MIMI service verbs only, as the aliases in `aliases.toml`\n\
+         spell them. An alias is global: type it in the mimid buffer, or\n\
+         it is sent to whichever server that buffer belongs to.\n\n\
+         Exact bytes on the wire are not exact free text at the service.\n\
+         `/raw MIMID <command>` is the compatibility form, and mimid\n\
+         rejoins its parameters with single spaces; for a command whose\n\
+         text tail must arrive as typed, send\n\
+         `/raw PRIVMSG *mimid :<command>`. Halloy's own `/msg` combines\n\
+         its arguments and is not that path.\n\n\
+         | Alias | Usage | What it does |\n|---|---|---|\n"
+    );
+    for entry in common() {
+        for (name, _) in halloy_forms(entry) {
+            // An `-all` alias takes no argument, so its usage is the
+            // bare verb and not the catalogue's line for it.
+            let usage = if name.ends_with("-all") {
+                entry.name
+            } else {
+                entry.usage
+            };
+            out.push_str(&format!(
+                "| `/{}` | `{}` | {} |\n",
+                name,
+                markdown_cell(usage),
+                markdown_cell(entry.summary)
+            ));
+        }
+    }
+    out
 }
 
 fn json_string(text: &str) -> String {
@@ -697,8 +837,39 @@ mod tests {
                 "verbs.json",
                 "weechat/mimi_commands.py",
                 "irssi/mimi_commands.pl",
-                "goguma/COMMANDS.md"
+                "goguma/COMMANDS.md",
+                "halloy/aliases.toml",
+                "halloy/COMMANDS.md",
+                "thelounge/verbs.json",
             ]
         );
+    }
+
+    /// Only `catalogue` and `devices` may take an argument or not, so
+    /// only those two get the pair of Halloy aliases. A third would
+    /// mean a usage line changed and the pack's README with it.
+    #[test]
+    fn two_verbs_have_an_optional_first_argument() {
+        assert_eq!(
+            common()
+                .filter(|entry| first_argument(entry) == FirstArgument::Optional)
+                .map(|entry| entry.name)
+                .collect::<Vec<_>>(),
+            ["catalogue", "devices"]
+        );
+    }
+
+    /// The Lounge's packaged table is the root one, not a second
+    /// rendering of the catalogue that could drift from it.
+    #[test]
+    fn the_lounge_s_table_is_the_root_table() {
+        let by_path = |path: &str| {
+            artifacts()
+                .into_iter()
+                .find(|file| file.path == path)
+                .unwrap_or_else(|| panic!("{path} is generated"))
+                .contents
+        };
+        assert_eq!(by_path("thelounge/verbs.json"), by_path("verbs.json"));
     }
 }
