@@ -22,6 +22,14 @@
       "created_at": "2026-12-30T03:41:14.782739431Z",
       "created_by": "claude-code/6ef004e3",
       "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-b26j.5",
+      "depends_on_id": "mimid-b26j.1",
+      "type": "blocks",
+      "created_at": "2026-12-30T03:41:19.391535882Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
     }
   ]
 }
