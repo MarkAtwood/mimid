@@ -1,0 +1,20 @@
+{
+  "name": "thelounge-plugin-mimid",
+  "version": "1.0.0",
+  "description": "MIMI service verbs for The Lounge, over the raw MIMID IRC command",
+  "license": "Apache-2.0",
+  "main": "index.js",
+  "keywords": [
+    "thelounge",
+    "thelounge-plugin"
+  ],
+  "files": [
+    "index.js",
+    "verbs.json",
+    "README.md"
+  ],
+  "thelounge": {
+    "name": "mimid",
+    "supports": "4.5.2"
+  }
+}

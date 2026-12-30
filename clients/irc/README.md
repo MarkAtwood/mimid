@@ -24,7 +24,10 @@ clients/irc/
   halloy/COMMANDS.md         its generated command card
   halloy/reroute.toml        its notice rerouting, to merge
   halloy/README.md           Halloy installation and tests
+  thelounge/index.js         The Lounge's /mimi plugin
+  thelounge/package.json     its installable package
   thelounge/verbs.json       the catalogue again, for the packaged plugin
+  thelounge/README.md        The Lounge installation and tests
   harness/sent_lines.py      exact sent-line assertions for Python tests
   harness/MIMI/Test/SentLines.pm
                              the same helper for Perl tests
@@ -36,10 +39,10 @@ packs (epic mimid-b26j). HexChat's is a Python addon, like WeeChat's,
 and needs no table of its own: it installs `verbs.json` as
 `addons/mimi_verbs.json`, because HexChat autoloads every `.py` in that
 directory and a Python table would be run as a second addon. Halloy's
-is complete and config-only, like Goguma's. The Lounge's directory
-holds only its copy of the table so far: its plugin, README and tests
-land with its own bead, and no one is expected to install from that
-directory until they do.
+is complete and config-only, like Goguma's. The Lounge's is a
+server-side plugin the instance operator installs, so it is the one
+pack a user cannot add for themselves, and the one whose commands
+everyone on the instance gets.
 
 No second-wave pack has been run against its real client yet. Each
 README's "what still needs a real client run" list says what is
@@ -47,8 +50,9 @@ outstanding, and decision mimid-1wgh.403 keeps that run a delivery
 step rather than something the offline tests may claim.
 
 The client-specific loaders and their README files are the WeeChat, irssi
-and Goguma packs, HexChat's addon and Halloy's merged configuration.
-They install alongside the generated table they read;
+and Goguma packs, HexChat's addon, The Lounge's plugin and Halloy's
+merged configuration. They install alongside the generated table they
+read;
 there is no build step for a user. WeeChat and irssi provide
 `/mimi <verb>`; Goguma has no extension API and uses its command card
 with `/quote MIMID` or `/quote PRIVMSG *mimid :<command>`.
