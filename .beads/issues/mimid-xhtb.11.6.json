@@ -1,0 +1,22 @@
+{
+  "id": "mimid-xhtb.11.6",
+  "title": "mimi-mls: unwind wire::rfc9420::spec onto emls's types",
+  "description": "Decision mimid-1wgh.405: mimid parses MIMI's wire format, emls parses\nMLS structures. spec.rs is all MLS structures, so all of it goes.\nSupersedes the work beads .11.5.1, .11.5.2 and .11.5.3, which were\nclosed as cancelled.\n\nTHE BLOCKING STEP\n\nemls is an optional dependency today (feature `emls`, off by default)\nand openmls is mandatory. wire is in every build, so wire cannot use\nemls until emls is mandatory. Making it mandatory is one Cargo.toml\nchange plus whatever the differential-testing feature flag then means;\nit is not hard, but it is the step everything else waits on, and it is\nthe point of no return for the openmls backend. Do it first and on its\nown, so the revert is one commit.\n\nWHAT REPLACES WHAT\n\n- spec.rs's Credential, Capabilities, Lifetime, Extension, LeafNode,\n  LeafNodeSource, ParentNode, Node, KeyPackage, HpkeCiphertext,\n  RequiredCapabilities, ExternalSender, EncryptedGroupSecrets,\n  Welcome: emls's own, from `emls::messages` and its siblings.\n- spec.rs's GroupInfoExtensions and extension_type: emls's extension\n  types. This one landed on 2026-12-30 in commit b73b5aa8 and is kept\n  meanwhile, because it is already openmls-free and reverting it would\n  put openmls back into ratchet_tree_options.rs only to take it out\n  again. It is not precedent for writing more.\n- ratchet_tree_options.rs: `emls-ratchet-tree-options`.\n- semiprivate.rs's content decoding: `emls-semiprivate`. See\n  mimid-xhtb.11.3.1, retargeted.\n- `opaque_wire_type!`'s `decode_canonical::\u003cT, R\u003e` oracle: emls's type\n  in place of the OpenMLS one. The design note's open question about\n  what that T becomes is answered; there is no third answer.\n\nWHAT STAYS\n\nmimi-protocol's own messages, which embed an MLSMessage without a\nlength prefix and read more fields after it (update.rs:388 reads a\nmessage, then more_proposals, from the same reader). emls's Decode\nconsumes exactly one value and advances the reader, which is what that\nneeds, and Reader::consumed_since gives the exact received bytes for\nhashing-as-received. So the embedding works directly on emls and needs\nno mimid parser under it.\n\nEVIDENCE\n\nAGENTS.md's fixture direction is unchanged and now applies to MIMI's\nstructures, where mimid is the implementation. The hand-written byte\nfixtures already written for the MLS structures are not wasted: they\nbecome differentials against emls, which is what they were worth all\nalong. Deleting a structure deletes its fixtures only if no MIMI\nstructure embeds it.\n\nSIZE\n\nspec.rs is about 750 lines before its tests. Expect the diff to be\nmostly deletion.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-30T19:00:30.956243537Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-30T19:00:30.956243537Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-xhtb.11.6",
+      "depends_on_id": "mimid-xhtb.11",
+      "type": "parent-child",
+      "created_at": "2026-12-30T19:00:45.40929564Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -83,17 +83,30 @@ either backend, and gets no trait:
 - `label.rs`: SignWithLabel, VerifyWithLabel, EncryptWithLabel, AEAD,
   hash and random. RFC 9420 labelled crypto over suite 1, the same
   computation whoever holds the group.
-- `wire/`: the message types and their codecs, including the
-  SemiPrivateMessage, ratchet-tree-options and `app_data_dictionary`
-  shapes. These are the drafts written out; an engine does not get to
-  have an opinion about them. One qualification, found while porting the
-  store: the types are mimid's own, each holding `bytes: Vec<u8>`, but
+- `wire/`: the MIMI messages themselves, which embed MLS structures
+  without a length prefix, and the few header fields mimid routes on.
+  The embedding is MIMI's own invention, so finding where an embedded
+  MLSMessage ends is MIMI's problem and stays here.
+
+  **Not** the MLS structures inside it. This bullet used to claim them
+  too -- "the drafts written out; an engine does not get to have an
+  opinion about them" -- and decision mimid-1wgh.405 reversed that on
+  2026-12-30: mimid parses MIMI's wire format, emls parses MLS. emls
+  already has the full RFC 9420 proposal select with a registry for
+  unknown types, `emls-extensions`, `emls-semiprivate` and
+  `emls-ratchet-tree-options`, and its `Decode` consumes exactly one
+  value and advances the reader, which is what the unprefixed
+  embedding needs. `app_data_dictionary` had already gone this way:
+  `Cargo.toml` takes it from `emls-extensions` so that mimid is not
+  its own oracle for the draft its differential tests check it
+  against. The rest follows, in bead mimid-xhtb.11.6.
+
+  The same reversal answers the qualification this bullet carried.
   `opaque_wire_type!` builds the decoders of `KeyPackageRef`,
   `ProposalRef` and `SignaturePublicKey` around
-  `decode_canonical::<T, R>` with an OpenMLS `T` as the oracle that the
-  encoding is canonical. Nothing about the types changes with the
-  backend; those three decoders need a canonical check that does not
-  name OpenMLS, which is a stage 2 question and not a store one.
+  `decode_canonical::<T, R>` with an OpenMLS `T` as the canonicality
+  oracle, and the open question was what that `T` becomes when OpenMLS
+  goes. It becomes emls's type: there is no third answer to look for.
 - `didwebvh.rs`, `x509.rs`, `media_type.rs`: the credential rules and
   the did:webvh log cache, which read leaves the engine produced but
   decide nothing an engine knows about.
