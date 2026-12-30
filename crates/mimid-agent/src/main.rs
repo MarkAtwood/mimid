@@ -290,9 +290,14 @@ fn hangup_reloads(reloader: Option<Arc<dyn Reload>>) -> impl Future<Output = ()>
         loop {
             hangup.recv().await;
             match &reloader {
+                // No line here: `Reloader::reload` writes the one
+                // line for the reload, carrying what asked, and it is
+                // the only layer that knows the whole outcome
+                // (decision mimid-1wgh.404). A signal has nobody to
+                // answer, so what `REHASH` would have put in NOTICEs
+                // is in that line (bead mimid-1wgh.140.10).
                 Some(reloader) => {
-                    let reloaded = reloader.reload().await;
-                    mimid_agent::log_reloaded("SIGHUP", &reloaded);
+                    reloader.reload("SIGHUP").await;
                 }
                 None => tracing::warn!(
                     name: "config_reload_without_a_file",

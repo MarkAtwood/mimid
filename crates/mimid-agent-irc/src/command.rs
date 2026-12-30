@@ -3968,7 +3968,10 @@ impl Session {
             return;
         };
         let path = reload.config_file();
-        let done = reload.reload().await;
+        // The daemon writes the one log line for the reload and needs
+        // to know what asked; the user asking is answered in NOTICEs
+        // below either way (decision mimid-1wgh.404).
+        let done = reload.reload("REHASH").await;
         if let Some(why) = &done.failed {
             self.server_notice_cut(&format!(
                 "REHASH: {why}; every setting in use is what it was"

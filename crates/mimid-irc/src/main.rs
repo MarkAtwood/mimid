@@ -118,25 +118,12 @@ async fn run(path: &std::path::Path) -> anyhow::Result<()> {
             _ = interrupt.recv() => break,
             _ = hangup.recv() => {
                 let Some(reload) = &reload else { continue };
-                let reloaded = reload.reload().await;
-                match &reloaded.failed {
-                    // No line here: Reloader::reload has already
-                    // written irc_config_reload_refused, with the same
-                    // reason and with `suppressed`, and writing it
-                    // again under the same name made a count by name
-                    // twice the truth (bead mimid-hehk.215). The cost
-                    // is that a refusal no longer says it was a SIGHUP
-                    // rather than a REHASH; the rate-limited line is
-                    // the one an operator is meant to find.
-                    Some(_) => {}
-                    None => tracing::info!(
-                        name: "irc_config_reloaded",
-                        asked_by = "SIGHUP",
-                        applied = reloaded.applied.join(","),
-                        needs_restart = reloaded.needs_restart.join(","),
-                        "the configuration was read again"
-                    ),
-                }
+                // No line here: `Reloader::reload` writes the one
+                // line for the reload, refused or done, carrying what
+                // asked and `suppressed` where it is rate limited. It
+                // is the only layer that knows the whole outcome
+                // (decision mimid-1wgh.404).
+                reload.reload("SIGHUP").await;
             }
         }
     }

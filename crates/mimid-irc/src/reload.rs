@@ -50,7 +50,10 @@ impl Reload for Reloader {
         self.path.display().to_string()
     }
 
-    fn reload(&self) -> std::pin::Pin<Box<dyn Future<Output = Reloaded> + Send + '_>> {
+    fn reload<'a>(
+        &'a self,
+        asked_by: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Reloaded> + Send + 'a>> {
         Box::pin(async move {
             let _turn = self.turn.lock().await;
             let new = match Config::load(&self.path) {
@@ -62,6 +65,7 @@ impl Reload for Reloader {
                     if let Some(suppressed) = Refusal::IrcConfigReloadRefused.count() {
                         tracing::warn!(
                             name: "irc_config_reload_refused",
+                            asked_by,
                             reason = %error,
                             suppressed,
                             "the configuration file was not read again; \
@@ -87,12 +91,21 @@ impl Reload for Reloader {
                     ),
                 }
             }
-            // DEBUG: a registered client decides how many there are.
-            tracing::debug!(
-                applied = applied.join(","),
-                needs_restart = needs_restart.join(","),
-                "the configuration was read again"
-            );
+            if !applied.is_empty() || !needs_restart.is_empty() {
+                // Names only, never values. Nothing at all when the
+                // file matches the settings in use: that is no state
+                // transition, and a REHASH still answers its user that
+                // the file has not changed. The agent's own line is the
+                // same shape (decision mimid-1wgh.404); what still
+                // bounds its volume is bead mimid-hehk.215.1.
+                tracing::info!(
+                    name: "irc_config_reloaded",
+                    asked_by,
+                    applied = applied.join(","),
+                    needs_restart = needs_restart.join(","),
+                    "the configuration was read again"
+                );
+            }
             Reloaded::new(applied, needs_restart)
         })
     }

@@ -107,44 +107,15 @@ impl Reloader {
     }
 }
 
-/// Logs what one [`Reload::reload`] did, for a caller with nobody to
-/// answer (bead mimid-1wgh.140.10).
-///
-/// IRC's REHASH answers the user who asked, a NOTICE per setting and
-/// then 382, or a NOTICE saying what was refused. A signal has no such
-/// user, so the same [`Reloaded`] goes to the log instead.
-///
-/// `failed` is logged as the one-line reason [`Reloaded`] carries and
-/// never as an error with its source chain: the chain of
-/// `ConfigError::Parse` quotes the line the `toml` parser stumbled on,
-/// which can be `[tls.acme.acme_dns] password` (§7.38; AGENTS.md
-/// "secrets never reach logs"). `Reloader::reload` has already reduced
-/// it to that line for the same reason.
-pub fn log_reloaded(asked_by: &str, reloaded: &Reloaded) {
-    if let Some(why) = &reloaded.failed {
-        tracing::warn!(
-            name: "config_reload_refused",
-            asked_by,
-            reason = why,
-            "the configuration was not read again; the settings in use are unchanged"
-        );
-        return;
-    }
-    tracing::info!(
-        name: "config_reloaded",
-        asked_by,
-        applied = reloaded.applied.join(","),
-        needs_restart = reloaded.needs_restart.join(","),
-        "the configuration was read again"
-    );
-}
-
 impl Reload for Reloader {
     fn config_file(&self) -> String {
         self.path.display().to_string()
     }
 
-    fn reload(&self) -> std::pin::Pin<Box<dyn Future<Output = Reloaded> + Send + '_>> {
+    fn reload<'a>(
+        &'a self,
+        asked_by: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Reloaded> + Send + 'a>> {
         Box::pin(async move {
             let new = match Config::load(&self.path) {
                 Ok(new) => new,
@@ -159,6 +130,7 @@ impl Reload for Reloader {
                     if let Some(suppressed) = Refusal::AgentConfigReloadRefused.count() {
                         tracing::warn!(
                             name: "agent_config_reload_refused",
+                            asked_by,
                             reason = %error,
                             suppressed,
                             "the configuration file was not read again; \
@@ -186,15 +158,6 @@ impl Reload for Reloader {
                 }
                 running.invites = new.invites;
             }
-            if !changes.applied.is_empty() {
-                // Names only. A value here would put `invites` in the
-                // log on the way to putting a password there.
-                tracing::info!(
-                    name: "agent_config_reloaded",
-                    applied = %changes.applied.join(" "),
-                    "settings read again from the configuration file are in use"
-                );
-            }
             let names =
                 |keys: &[&str]| -> Vec<String> { keys.iter().map(|k| (*k).to_owned()).collect() };
             let mut applied = names(&changes.applied);
@@ -220,7 +183,25 @@ impl Reload for Reloader {
                     ),
                 }
             }
-            Reloaded::new(applied, names(&changes.needs_restart))
+            let needs_restart = names(&changes.needs_restart);
+            if !applied.is_empty() || !needs_restart.is_empty() {
+                // Names only, never values: a value here would put
+                // `invites` in the log on the way to putting a password
+                // there. Logged after the certificate, so `applied`
+                // is the whole of what the reload did and not what it
+                // had done so far. Nothing at all when the file matches
+                // the settings in use: that is no state transition, and
+                // a REHASH still answers its user that the file has not
+                // changed (decision mimid-1wgh.404).
+                tracing::info!(
+                    name: "agent_config_reloaded",
+                    asked_by,
+                    applied = applied.join(","),
+                    needs_restart = needs_restart.join(","),
+                    "the configuration was read again"
+                );
+            }
+            Reloaded::new(applied, needs_restart)
         })
     }
 }
@@ -250,14 +231,54 @@ mod log_tests {
         }
     }
 
-    fn logged(reloaded: &Reloaded) -> String {
+    /// A configuration file naming `state` under `dir`, with `extra`
+    /// appended. `state_dir` is not opened by a read, so the path need
+    /// not exist for the file to load.
+    fn file(dir: &std::path::Path, extra: &str) -> PathBuf {
+        let path = dir.join("agent.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "server_url = \"http://127.0.0.1:8080\"\n\
+                 user_uri = \"mimi://a.example/u/alice\"\n\
+                 token_file = \"{d}/token\"\n\
+                 state_dir = \"{d}/state\"\n{extra}",
+                d = dir.display()
+            ),
+        )
+        .expect("the fixture is written");
+        path
+    }
+
+    /// A directory of this test's own, named for the test.
+    fn dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mimid-reload-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the fixture directory is made");
+        dir
+    }
+
+    /// A `Reloader` over `path`, with no store and no TLS.
+    fn reloader(path: &std::path::Path) -> Reloader {
+        let config = Config::load(path).expect("the fixture loads");
+        Reloader::new(
+            path.to_path_buf(),
+            &config,
+            Arc::new(std::sync::RwLock::new(Vec::new())),
+            None,
+        )
+    }
+
+    /// What one `reload` wrote to the log.
+    async fn logged(reloader: &Reloader, asked_by: &str) -> String {
         let capture = Capture::default();
         let writer = capture.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, || log_reloaded("SIGHUP", reloaded));
+        let guard = tracing::subscriber::set_default(subscriber);
+        reloader.reload(asked_by).await;
+        drop(guard);
         let bytes = capture
             .0
             .lock()
@@ -266,45 +287,68 @@ mod log_tests {
         String::from_utf8(bytes).expect("UTF-8")
     }
 
-    /// A signal has nobody to answer, so what REHASH would have said in
-    /// NOTICEs goes to the log instead (bead mimid-1wgh.140.10).
-    #[test]
-    fn a_reload_asked_for_by_signal_is_logged() {
-        let said = logged(&Reloaded::new(
-            vec!["[jmap] listen".to_owned()],
-            vec!["[irc] listen".to_owned()],
-        ));
+    /// A reload writes one line naming what asked, what is in use and
+    /// what waits for a restart, whichever path asked for it: a signal
+    /// has nobody to answer, and a `REHASH`'s user is answered in
+    /// NOTICEs as well (beads mimid-1wgh.140.10, mimid-hehk.215;
+    /// decision mimid-1wgh.404).
+    #[tokio::test]
+    async fn a_reload_is_logged_once_under_the_name_of_what_asked() {
+        let dir = dir("asked-by");
+        let path = file(&dir, "listen = \"127.0.0.1:8484\"\n");
+        let reloader = reloader(&path);
+        // `invites` is the one setting a running daemon takes;
+        // `listen` is taken at start, so it is named as needing one.
+        file(&dir, "listen = \"127.0.0.1:8485\"\ninvites = \"any\"\n");
+        let said = logged(&reloader, "SIGHUP").await;
         // The `fmt` layer renders the message and the fields; the
         // event's own name is metadata it does not print.
         assert!(said.contains("the configuration was read again"), "{said}");
         assert!(said.contains("asked_by=\"SIGHUP\""), "{said}");
-        assert!(said.contains("[jmap] listen"), "{said}");
-        assert!(said.contains("[irc] listen"), "{said}");
+        assert!(said.contains("applied=\"invites\""), "{said}");
+        assert!(said.contains("needs_restart=\"listen\""), "{said}");
         assert!(
             !said.contains("WARN"),
             "a reload that read the file: {said}"
         );
+        assert_eq!(said.lines().count(), 1, "one line, not two: {said}");
     }
 
-    /// A refusal carries the one line `Reloaded` holds and nothing
-    /// around it: the source chain of a parse failure quotes the line the
-    /// parser stumbled on, which can be `[tls.acme.acme_dns] password`
-    /// (AGENTS.md "secrets never reach logs").
-    #[test]
-    fn a_refused_reload_logs_the_reason_and_no_more() {
-        let said = logged(&Reloaded::failed("the file could not be parsed"));
-        // The `fmt` layer renders the message and the fields; the
-        // event's own name is metadata it does not print.
+    /// A file that has not changed is no state transition and writes
+    /// nothing; a `REHASH` still answers its user that it has not
+    /// changed (decision mimid-1wgh.404).
+    #[tokio::test]
+    async fn a_reload_that_changes_nothing_writes_nothing() {
+        let dir = dir("unchanged");
+        let path = file(&dir, "listen = \"127.0.0.1:8484\"\n");
+        let reloader = reloader(&path);
+        assert_eq!(logged(&reloader, "SIGHUP").await, "");
+    }
+
+    /// A refusal carries the one line the error's `Display` holds and
+    /// nothing around it: the source chain of a parse failure quotes the
+    /// line the parser stumbled on, which can be
+    /// `[tls.acme.acme_dns] password` (AGENTS.md "secrets never reach
+    /// logs"). It is rate limited, because a registered client decides
+    /// how many `REHASH`es there are (bead mimid-sami).
+    #[tokio::test]
+    async fn a_refused_reload_logs_the_reason_and_no_more() {
+        Refusal::AgentConfigReloadRefused.reset_for_test();
+        let dir = dir("refused");
+        let path = file(&dir, "listen = \"127.0.0.1:8484\"\n");
+        let reloader = reloader(&path);
+        std::fs::write(&path, "password = \"swordfish-marker\"\nthis is not toml\n")
+            .expect("the broken fixture is written");
+        let said = logged(&reloader, "SIGHUP").await;
         assert!(said.contains("WARN"), "{said}");
         assert!(said.contains("was not read again"), "{said}");
-        assert!(
-            said.contains("reason=\"the file could not be parsed\""),
-            "{said}"
-        );
-        assert!(!said.contains("password"), "{said}");
+        assert!(said.contains("asked_by=\"SIGHUP\""), "{said}");
+        assert!(said.contains("suppressed=0"), "{said}");
+        assert!(!said.contains("swordfish-marker"), "{said}");
         assert!(
             !said.contains("the configuration was read again"),
             "not both lines: {said}"
         );
+        assert_eq!(said.lines().count(), 1, "one line, not two: {said}");
     }
 }

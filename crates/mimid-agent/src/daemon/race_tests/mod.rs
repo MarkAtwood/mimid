@@ -89,7 +89,7 @@ async fn user_started_during_reload(start: Start) -> Started {
     // The build has read `any` and has not made or attached its store.
     barrier.reached.wait().await;
     std::fs::write(&path, config_text("from-allowed")).unwrap();
-    let reloaded = mimid_agent_irc::Reload::reload(reload.as_ref()).await;
+    let reloaded = mimid_agent_irc::Reload::reload(reload.as_ref(), "REHASH").await;
     assert_eq!(reloaded.failed, None, "{reloaded:?}");
     // This is the answer REHASH formats for the operator.
     assert!(
@@ -146,7 +146,7 @@ async fn assert_started_during_reload_gets_the_new_policy(start: Start) {
         .as_ref()
         .expect("a file to reload")
         .as_ref();
-    let again = mimid_agent_irc::Reload::reload(reload).await;
+    let again = mimid_agent_irc::Reload::reload(reload, "REHASH").await;
     assert!(
         !again.applied.iter().any(|name| name == "invites"),
         "{start:?}: {again:?}"
@@ -178,7 +178,7 @@ async fn a_reload_still_updates_users_started_earlier() {
         .replace("invites = \"from-allowed\"", "invites = \"never\"");
     std::fs::write(&started.path, text).unwrap();
     let reload = started.roster.reload.as_ref().expect("a file to reload");
-    let reloaded = mimid_agent_irc::Reload::reload(reload.as_ref()).await;
+    let reloaded = mimid_agent_irc::Reload::reload(reload.as_ref(), "REHASH").await;
     assert_eq!(reloaded.failed, None, "{reloaded:?}");
     assert!(
         reloaded.applied.iter().any(|name| name == "invites"),

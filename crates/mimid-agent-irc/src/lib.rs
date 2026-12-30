@@ -442,7 +442,17 @@ pub trait Reload: std::fmt::Debug + Send + Sync {
     fn config_file(&self) -> String;
 
     /// Reads the file again and applies what can be applied.
-    fn reload(&self) -> std::pin::Pin<Box<dyn Future<Output = Reloaded> + Send + '_>>;
+    ///
+    /// `asked_by` is what asked for it, as the daemon's log calls it:
+    /// `"REHASH"` from this crate, `"SIGHUP"` from a signal handler. The
+    /// implementor writes the one log line for the reload, so it has to
+    /// be told, and the line is written where the whole outcome is known
+    /// rather than assembled by whichever layer saw part of it
+    /// (decision mimid-1wgh.404).
+    fn reload<'a>(
+        &'a self,
+        asked_by: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Reloaded> + Send + 'a>>;
 }
 
 /// What one [`Reload::reload`] did.
