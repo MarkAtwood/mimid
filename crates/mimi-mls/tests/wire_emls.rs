@@ -14,8 +14,6 @@
 //! comparison inside `decode_from_read`, so `canonical` returning `Ok`
 //! *is* the round trip.
 
-#![cfg(feature = "emls")]
-
 use std::fs;
 use std::path::Path;
 

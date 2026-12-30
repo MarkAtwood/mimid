@@ -5,26 +5,28 @@ edition.workspace = true
 license.workspace = true
 description = "MLS layer for the mimid MIMI reference implementation"
 
-[features]
-# A second MLS backend beside OpenMLS, for the differential testing epic
-# mimid-xhtb. Off by default, so a default build resolves no emls crate
-# at all. It does not change which backend a build runs on: see
-# `backend`'s module documentation for why it cannot yet.
-emls = ["dep:emls", "dep:emls-codec", "dep:emls-extensions"]
-
 [dependencies]
 openmls.workspace = true
-# The second backend (feature `emls`, bead mimid-xhtb.3). From its
-# crates.io release, never a path dependency on the ../emls checkout, for
-# the reason the webpki comment below records for PKIX (Mark 2026-12-16):
-# the gate and CI must build what a user of this crate would get. One
-# consumer, so the pin lives here and not in [workspace.dependencies].
-emls = { version = "=0.4.0", optional = true }
+# emls (bead mimid-xhtb.3), the second backend and, under decision
+# mimid-1wgh.405, the parser for every MLS structure mimid reads.
+# Not optional, and that is what .405 costs: `wire` reads those
+# structures and is in every build and cannot be feature gated, so emls
+# is in every build too. The callers move over in bead mimid-xhtb.11.6;
+# the dependency goes first so that they can. Cheap to make mandatory:
+# emls itself pulls only emls-codec, emls-crypto's traits, thiserror and
+# subtle, and no crypto backend, since emls-crypto-rustcrypto is a
+# separate crate this one does not take.
+# From its crates.io release, never a path dependency on the ../emls
+# checkout, for the reason the webpki comment below records for PKIX
+# (Mark 2026-12-16): the gate and CI must build what a user of this
+# crate would get. One consumer, so the pin lives here and not in
+# [workspace.dependencies].
+emls = "=0.4.0"
 # emls's codec, named directly for its `std` feature: `read` is where the
 # run-time byte budget lives, and emls does not turn that feature on
 # itself. Same exact version as the one `emls` depends on, or the Decode
 # and Encode bounds would be a different crate's traits.
-emls-codec = { version = "=0.4.0", features = ["std"], optional = true }
+emls-codec = { version = "=0.4.0", features = ["std"] }
 # emls's mls-extensions-11, for one type: `AppDataDictionary`, the §5
 # dictionary the leaf and GroupContext views read. Decoding it here
 # instead would make mimid its own oracle for the draft the differential
@@ -32,7 +34,7 @@ emls-codec = { version = "=0.4.0", features = ["std"], optional = true }
 # adds no crate to the build that `emls` did not already. 0.4.0 is the
 # first release with `ComponentRules`, the trait mimid implements per
 # group under decision mimid-1wgh.392; 0.3.0 had no such trait.
-emls-extensions = { version = "=0.4.0", optional = true }
+emls-extensions = "=0.4.0"
 openmls_rust_crypto.workspace = true
 openmls_sqlite_storage.workspace = true
 openmls_traits.workspace = true

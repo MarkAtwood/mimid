@@ -804,6 +804,62 @@ dependencies = [
 ]
 
 [[package]]
+name = "emls"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8158933566c6065002db8493b9543aa8e720bef6f250f8b32e0d222c3180e0e8"
+dependencies = [
+ "emls-codec",
+ "emls-crypto",
+ "subtle",
+ "thiserror",
+]
+
+[[package]]
+name = "emls-codec"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e47617894c3d80504df0024202ce7856b09f263adaca16913f0f314610641d3"
+dependencies = [
+ "emls-codec-derive",
+ "thiserror",
+]
+
+[[package]]
+name = "emls-codec-derive"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "54baee793492197708a9b05328efd5e3e04336003080b52c79049c7662b03a18"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "emls-crypto"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d99c850f9584dedc45b47cea3b49afa83f5afbf4aaf1c2f10f29ed7712518585"
+dependencies = [
+ "emls-codec",
+ "subtle",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
+name = "emls-extensions"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4da37af2cd0ee480d411026fdf4819b2cfb19de004fe04aa8e89139ab644dae7"
+dependencies = [
+ "emls",
+ "emls-codec",
+ "emls-crypto",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2462,6 +2518,9 @@ name = "mimi-mls"
 version = "0.1.0"
 dependencies = [
  "der 0.8.3",
+ "emls",
+ "emls-codec",
+ "emls-extensions",
  "mimid-telemetry",
  "mls-didwebvh",
  "openmls",

@@ -219,12 +219,11 @@ pub use store::{StoreOf, StoredKeyPackage};
 
 /// The MLS library this build is on (bead mimid-xhtb.2).
 ///
-/// OpenMLS, the one this crate was written against, and OpenMLS whatever
-/// the features say: the `emls` feature adds a second backend beside it
-/// rather than in place of it, for the reason [`backend`]'s
-/// documentation gives. The aliases below are what would move with a
-/// change of backend: a caller writes [`Store`], not [`StoreOf`], unless
-/// it is comparing two backends in one test.
+/// OpenMLS, the one this crate was written against. The emls backend is
+/// compiled beside it in every build and holds no group yet, for the
+/// reason [`backend`]'s documentation gives. The aliases below are what
+/// would move with a change of backend: a caller writes [`Store`], not
+/// [`StoreOf`], unless it is comparing two backends in one test.
 pub type DefaultBackend = backend::OpenMls;
 
 /// The MLS state database, on the backend this build is on: what a

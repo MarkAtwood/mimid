@@ -16,28 +16,29 @@
 //! # Which backend a build runs on
 //!
 //! OpenMLS, always. [`OpenMls`] is the only implementation of [`Mls`],
-//! and [`crate::DefaultBackend`] names it whatever the features say.
+//! and [`crate::DefaultBackend`] names it.
 //!
-//! The `emls` feature adds a second backend ([`emls`], bead
-//! mimid-xhtb.3) without taking the first away, because cargo features
-//! are additive: a crate that depends on mimi-mls for OpenMLS must not
-//! lose it when something else in the build asks for emls. So the two
-//! are not alternatives here, and `--features emls` builds both.
+//! Both backends are compiled in every build. [`emls`] (bead
+//! mimid-xhtb.3) used to sit behind an `emls` feature, off by default;
+//! decision mimid-1wgh.405 made emls the parser for every MLS
+//! structure mimid reads, and [`crate::wire`], which reads them, is in
+//! every build and cannot be feature gated. So the feature went rather
+//! than becoming a lie. Holding both is what that costs, and it was
+//! always the shape here: cargo features are additive, so a feature
+//! could only ever have added emls beside OpenMLS, never in place of
+//! it.
 //!
-//! A build cannot yet run *on* emls, whatever the features say, and the
-//! reason is not this module: OpenMLS is still named directly by
-//! [`crate::wire`]'s codecs, [`crate::label`], the identity module and
+//! A build still cannot run *on* emls, and the reason is not this
+//! module: OpenMLS is still named directly by [`crate::wire`]'s
+//! codecs, [`crate::label`], the identity module and
 //! [`crate::didwebvh`], which are the parts of this crate that are the
 //! spec rather than the library and should name no library at all.
-//! Until they are moved off it, selecting emls would select a backend
-//! for the group while the codecs and the credential rules around it
-//! stayed on OpenMLS. Epic mimid-xhtb owns that move; this module's job
-//! is to make the second backend exist and be comparable with the
-//! first, which is what the differential tests need.
+//! Bead mimid-xhtb.11.6 moves `wire` over. Until that is done,
+//! choosing emls would choose a backend for the group while the codecs
+//! and the credential rules around it stayed on OpenMLS.
 
 pub mod openmls;
 
-#[cfg(feature = "emls")]
 pub mod emls;
 
 use crate::{
@@ -50,7 +51,6 @@ use crate::{
 
 pub use openmls::OpenMls;
 
-#[cfg(feature = "emls")]
 pub use emls::Emls;
 
 /// An MLS library this crate can be built on.

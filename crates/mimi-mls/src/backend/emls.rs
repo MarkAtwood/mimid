@@ -1,4 +1,4 @@
-//! The emls backend (bead mimid-xhtb.3), behind the `emls` feature.
+//! The emls backend (bead mimid-xhtb.3), compiled in every build.
 //!
 //! emls is a second, independent MLS implementation: sans-I/O, `no_std`
 //! with alloc, storing its state as a list of record writes and deletes

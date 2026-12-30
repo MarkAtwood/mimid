@@ -791,39 +791,50 @@ backend. Nothing in the workspace can produce `EchoOnly` until the emls
 backend lands, so its contract is tested on the type and its absence is
 tested on the group (`member_pending_tree`).
 
-## 6b. The `emls` feature adds a backend, it does not pick one (bead mimid-xhtb.3.1)
+## 6b. Both backends are compiled, and the feature that said so is gone (bead mimid-xhtb.3.1)
 
-The `emls` feature on mimi-mls is additive, as every cargo feature must
-be: it compiles `backend::emls` beside `backend::openmls` and leaves
+The `emls` feature on mimi-mls was additive, as every cargo feature
+must be: it compiled `backend::emls` beside `backend::openmls` and left
 `DefaultBackend` naming OpenMLS. Turning it on in a build that wanted
 OpenMLS must not take OpenMLS away, and with features that is not a
-choice the author gets to make. So `--features emls` builds both, and
-section 2's accepted consequence above — both dependency trees in one
-build, only the oracle tests enabling the second — is what that costs.
+choice the author gets to make.
 
-What it cannot yet do is run mimid *on* emls, and the obstacle is not
-the seam. `wire`'s codecs, `label`, `identity` and `didwebvh` still
-name OpenMLS directly: about 70 uses across six files, none of them in
-test code. Those are the parts of mimi-mls that are the spec rather
-than the library, and section 3 says they should name no library at
-all. In `wire` those uses are lighter than the count suggests, as
-section 6d records: the wire types hold bytes, not library values, and
-OpenMLS is the validator rather than the representation. Until they are moved, choosing emls would choose a backend for the
+The feature is gone as of 2026-12-30, and emls is a plain dependency.
+Decision mimid-1wgh.405 made emls the parser for every MLS structure
+mimid reads; `wire` reads them, and `wire` is in every build and cannot
+be feature gated, so emls is in every build. A feature that could not
+be turned off is a lie, so it went rather than stayed. What section 2
+accepted as the cost of the oracle tests -- both dependency trees in
+one build -- is now simply the cost, paid by every build. It is a small
+one: emls pulls emls-codec, emls-crypto's traits, thiserror and subtle,
+and no crypto backend, since emls-crypto-rustcrypto is a separate crate
+mimi-mls does not take.
+
+What this still does not do is run mimid *on* emls, and the obstacle is
+not the seam. `wire`'s codecs, `label`, `identity` and `didwebvh` still
+name OpenMLS directly. Those are the parts of mimi-mls that are the
+spec rather than the library, and section 3 says they should name no
+library at all. In `wire` those uses are lighter than the count
+suggests, as section 6d records: the wire types hold bytes, not library
+values, and OpenMLS is the validator rather than the representation.
+Until they are moved, choosing emls would choose a backend for the
 group while the codecs, the labelled crypto and the credential rules
 around it stayed on OpenMLS, which is not a second implementation of
-anything — it is one implementation wearing two names, and a
+anything -- it is one implementation wearing two names, and a
 differential test over it would prove nothing.
 
-That move is not in bead mimid-xhtb.3's plan and has no bead yet. It is
-work the epic needs before "chosen at build time" in its title is true,
-and it is larger than any one of mimid-xhtb.3's sub-issues.
+This section used to end "that move is not in bead mimid-xhtb.3's plan
+and has no bead yet". It has one: mimid-xhtb.11.6, which unwinds `wire`
+onto emls's types and is what .405 asks for. `backend/emls.rs` already
+pairs eight wire types with their emls counterparts in its `proved_by!`
+map, written for the differential tests; .405 turns that map from a
+list of things to compare into the list of things to replace.
 
-Meanwhile the feature is not empty. `backend::emls` carries the one
-agreement the two libraries must already keep — the code point of RFC
-9420 suite 1, which mimid fixes and which a KeyPackage written by one
-backend and read by the other must agree on — asserted on the code
-point rather than on the constant's name, which the two spell
-differently.
+`backend::emls` also carries the one agreement the two libraries must
+already keep -- the code point of RFC 9420 suite 1, which mimid fixes
+and which a KeyPackage written by one backend and read by the other
+must agree on -- asserted on the code point rather than on the
+constant's name, which the two spell differently.
 
 ## 6c. emls's state is a part table, and mimid keeps three of its rules (bead mimid-xhtb.3.2)
 
