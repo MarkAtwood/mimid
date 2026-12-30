@@ -20,6 +20,8 @@ clients/irc/
   goguma/COMMANDS.md         its generated command card
   halloy/aliases.toml        Halloy's generated aliases, to merge
   halloy/COMMANDS.md         its generated command card
+  halloy/reroute.toml        its notice rerouting, to merge
+  halloy/README.md           Halloy installation and tests
   thelounge/verbs.json       the catalogue again, for the packaged plugin
   harness/sent_lines.py      exact sent-line assertions for Python tests
   harness/MIMI/Test/SentLines.pm
@@ -27,17 +29,23 @@ clients/irc/
   harness/sent_lines.js      the same helper for Node tests
 ```
 
-The `halloy/` and `thelounge/` tables are the shared half of the second
-wave of packs (epic mimid-b26j): the generator writes them, and the
-loaders, README files and tests that use them land with each client's
-own bead. Until then those two directories are tables with no pack
-around them, and no client is expected to install from them. HexChat,
-whose pack is also in that wave, needs no table of its own: it installs
-`verbs.json` as `addons/mimi_verbs.json`, because HexChat autoloads
-every `.py` in that directory.
+`halloy/` and `thelounge/` belong to the second wave of packs (epic
+mimid-b26j). Halloy's is complete and config-only, like Goguma's. The
+Lounge's directory holds only its copy of the table so far: its plugin,
+README and tests land with its own bead, and no one is expected to
+install from that directory until they do. HexChat, also in that wave,
+needs no table of its own: it installs `verbs.json` as
+`addons/mimi_verbs.json`, because HexChat autoloads every `.py` in that
+directory.
+
+No second-wave pack has been run against its real client yet. Each
+README's "what still needs a real client run" list says what is
+outstanding, and decision mimid-1wgh.403 keeps that run a delivery
+step rather than something the offline tests may claim.
 
 The client-specific loaders and their README files are the WeeChat, irssi
-and Goguma packs. They install alongside the generated table they read;
+and Goguma packs, and Halloy's merged configuration. They install
+alongside the generated table they read;
 there is no build step for a user. WeeChat and irssi provide
 `/mimi <verb>`; Goguma has no extension API and uses its command card
 with `/quote MIMID` or `/quote PRIVMSG *mimid :<command>`.

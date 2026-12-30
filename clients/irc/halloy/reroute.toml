@@ -1,0 +1,17 @@
+# MIMI notice rerouting for Halloy
+#
+# Hand-written, not generated: it names your mimid server block, which
+# `mimid-agent <config> setup halloy <device>` printed.
+#
+# Merge the marked entry into your own `[servers.mimid.reroute]`; if you
+# already have a `notice` array there, append to it rather than
+# replacing it. Update replaces the marked entry and uninstall removes
+# only it.
+#
+# This changes where a private NOTICE from the service is shown, and
+# nothing else: not privacy, not ordinary notices, not any command.
+
+[servers.mimid.reroute]
+# BEGIN MIMID PACK
+notice = [{ user = "*mimid", target = "server" }]
+# END MIMID PACK
