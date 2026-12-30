@@ -1467,8 +1467,19 @@ impl Link {
     fn adopt(&self, hello: ProviderHello, main: bool) -> Result<(), AgentError> {
         let mut current = lock(&self.hello);
         if normalized_uri(&hello.user_uri) != normalized_uri(&current.user_uri) {
-            tracing::error!(
-                name: "agent_provider_user_changed",
+            // DEBUG, and nameless with it: this crate is a library
+            // and does not dispose of the condition. It closes the
+            // stream and returns `AgentError::WrongUser`, whose
+            // `Display` is "the token is {provider}'s, not
+            // {configured}'s", and the embedder decides what that
+            // means. mimid-agent's `StopOnWrongUser` logs the
+            // documented `agent_user_stopping_wrong_user` (or
+            // `agent_stopping_wrong_user`) at ERROR with that error
+            // and the user, which is the same two URIs and the
+            // disposition besides; an ERROR here as well made one
+            // condition two lines (bead mimid-hehk.215; decision
+            // mimid-1wgh.404).
+            tracing::debug!(
                 configured = %current.user_uri,
                 provider = %hello.user_uri,
                 "the provider names another user for this agent's token; the live stream is closed"
