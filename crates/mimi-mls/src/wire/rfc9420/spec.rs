@@ -551,6 +551,101 @@ pub(crate) struct Welcome {
     pub(crate) encrypted_group_info: VLBytes,
 }
 
+/// RFC 9420 §6: the `select` on `Sender.sender_type`, with the
+/// `SenderType` enum that chooses it.
+///
+/// ```text
+/// enum {
+///     reserved(0),
+///     member(1),
+///     external(2),
+///     new_member_proposal(3),
+///     new_member_commit(4),
+///     (255)
+/// } SenderType;
+///
+/// struct {
+///     SenderType sender_type;
+///     select (Sender.sender_type) {
+///         case member:
+///             uint32 leaf_index;
+///         case external:
+///             uint32 sender_index;
+///         case new_member_commit:
+///         case new_member_proposal:
+///             struct{};
+///     };
+/// } Sender;
+/// ```
+///
+/// The variants are in the `SenderType` enum's order, which is not the
+/// `select`'s: the enum numbers `new_member_proposal(3)` before
+/// `new_member_commit(4)`, while the `select` lists the commit case
+/// first because the two share a body. Swapping them would be
+/// invisible to a re-encode and to a differential against another
+/// implementation, since both carry no payload and encode as one byte
+/// either way; the hand-written fixture is what holds the numbering.
+///
+/// Like [`LeafNodeSource`] this is a real enum rather than a kept code
+/// point, because the bytes that follow depend on it: `reserved(0)` and
+/// anything above `new_member_commit(4)` are refused because no reader
+/// can find the end of the structure, not as a policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+#[repr(u8)]
+pub(crate) enum Sender {
+    /// `case member: uint32 leaf_index;`
+    #[tls_codec(discriminant = 1)]
+    Member(u32),
+    /// `case external: uint32 sender_index;`
+    External(u32),
+    /// `case new_member_proposal: struct{};`
+    NewMemberProposal,
+    /// `case new_member_commit: struct{};`
+    NewMemberCommit,
+}
+
+/// RFC 9420 §6.3:
+///
+/// ```text
+/// struct {
+///     opaque group_id<V>;
+///     uint64 epoch;
+///     ContentType content_type;
+///     opaque authenticated_data<V>;
+///     opaque encrypted_sender_data<V>;
+///     opaque ciphertext<V>;
+/// } PrivateMessage;
+/// ```
+///
+/// # What is carried and what is validated
+///
+/// `ciphertext` and `encrypted_sender_data` are carried whole and are
+/// not read here (decision mimid-1wgh.396). They are ciphertext: this
+/// module could not parse them if it wanted to, and the backend
+/// decrypts and then parses what is inside. `content_type` and
+/// `authenticated_data` are in the clear by RFC 9420 §6.3 and are the
+/// two fields mimid routes on; nothing here checks that `content_type`
+/// agrees with the plaintext, which only the holder of the keys can do.
+///
+/// `content_type` is [`super::ContentType`], the one declaration this
+/// crate has of it, so a `PrivateMessage` and the public API agree on
+/// which byte values are a content type.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
+pub(crate) struct PrivateMessage {
+    /// `opaque group_id<V>`.
+    pub(crate) group_id: VLBytes,
+    /// `uint64 epoch`.
+    pub(crate) epoch: u64,
+    /// `ContentType content_type`, in the clear (§6.3).
+    pub(crate) content_type: super::ContentType,
+    /// `opaque authenticated_data<V>`, in the clear (§6.3).
+    pub(crate) authenticated_data: VLBytes,
+    /// `opaque encrypted_sender_data<V>`. Carried, never read here.
+    pub(crate) encrypted_sender_data: VLBytes,
+    /// `opaque ciphertext<V>`. Carried, never read here.
+    pub(crate) ciphertext: VLBytes,
+}
+
 #[cfg(test)]
 mod tests {
     use crate::backend::AppData as _;
@@ -840,6 +935,164 @@ mod tests {
             parent,
             "and reading those bytes gives the fields back"
         );
+    }
+
+    /// A `Sender` is the type byte RFC 9420 §6 numbers and the field
+    /// that byte selects, against bytes written out by hand.
+    ///
+    /// The two payload-carrying arms both carry one `uint32`, and the
+    /// two empty arms both carry nothing, so either pair could be
+    /// swapped without changing a single encoded byte. A re-encode
+    /// cannot show that and neither can a differential against another
+    /// implementation. Only the numbers can, which is why they are
+    /// written here rather than taken from the derive.
+    #[test]
+    fn a_sender_is_its_type_byte_and_the_field_that_byte_selects() {
+        #[rustfmt::skip]
+        let cases: [(Sender, &[u8]); 4] = [
+            (
+                Sender::Member(0x0102_0304),
+                &[
+                    // SenderType member(1).
+                    0x01,
+                    // uint32 leaf_index.
+                    0x01, 0x02, 0x03, 0x04,
+                ],
+            ),
+            (
+                Sender::External(0x0506_0708),
+                &[
+                    // SenderType external(2).
+                    0x02,
+                    // uint32 sender_index.
+                    0x05, 0x06, 0x07, 0x08,
+                ],
+            ),
+            (
+                // new_member_proposal is 3 and new_member_commit is 4.
+                // The `select` lists the commit case first because the
+                // two share a body; the enum numbers them the other way
+                // round, and the enum is what the wire carries.
+                Sender::NewMemberProposal,
+                &[0x03],
+            ),
+            (Sender::NewMemberCommit, &[0x04]),
+        ];
+
+        for (sender, expected) in cases {
+            assert_eq!(
+                sender.tls_serialize_detached().expect("encode"),
+                expected,
+                "{sender:?} is the encoding §6 writes"
+            );
+            assert_eq!(
+                Sender::tls_deserialize_exact(expected).expect("decode"),
+                sender,
+                "and reading those bytes gives it back"
+            );
+        }
+    }
+
+    /// RFC 9420 §6: `SenderType` is `reserved(0)` through
+    /// `new_member_commit(4)`. It governs a `select`, so anything else
+    /// is refused rather than skipped.
+    #[test]
+    fn a_sender_type_outside_the_select_is_refused() {
+        for bad in [0u8, 5, 6, 255] {
+            // With a uint32 after it, so the refusal is the type byte
+            // and not the length.
+            let encoded = [bad, 0x00, 0x00, 0x00, 0x01];
+            assert!(
+                Sender::tls_deserialize_exact(encoded).is_err(),
+                "sender_type {bad} must be refused"
+            );
+        }
+    }
+
+    /// A `PrivateMessage` is the six fields RFC 9420 §6.3 names, in
+    /// that order, against bytes written out by hand.
+    ///
+    /// Four of the six are `opaque<V>`, so any two of them could be
+    /// swapped and the byte stream would be identical; the fixture
+    /// gives each a different length and different contents so a swap
+    /// shows. `content_type` sits third, before `authenticated_data`,
+    /// which is the order §6.3 writes and not the order §6 writes for
+    /// `FramedContent`, where `content_type` comes after it.
+    #[test]
+    fn a_private_message_is_its_six_fields_in_the_order_section_6_3_writes() {
+        let message = PrivateMessage {
+            group_id: vec![0xa1, 0xa2].into(),
+            epoch: 0x0102_0304_0506_0708,
+            content_type: super::super::ContentType::Commit,
+            authenticated_data: vec![0xb1].into(),
+            encrypted_sender_data: vec![0xc1, 0xc2, 0xc3].into(),
+            ciphertext: vec![0xd1, 0xd2, 0xd3, 0xd4].into(),
+        };
+
+        #[rustfmt::skip]
+        let expected = [
+            // opaque group_id<V>, 2 bytes.
+            0x02, 0xa1, 0xa2,
+            // uint64 epoch.
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+            // ContentType commit(3), in the clear.
+            0x03,
+            // opaque authenticated_data<V>, 1 byte, in the clear.
+            0x01, 0xb1,
+            // opaque encrypted_sender_data<V>, 3 bytes.
+            0x03, 0xc1, 0xc2, 0xc3,
+            // opaque ciphertext<V>, 4 bytes.
+            0x04, 0xd1, 0xd2, 0xd3, 0xd4,
+        ];
+
+        assert_eq!(
+            message.tls_serialize_detached().expect("encode"),
+            expected,
+            "the encoding is the one §6.3 writes"
+        );
+        assert_eq!(
+            PrivateMessage::tls_deserialize_exact(expected).expect("decode"),
+            message,
+            "and reading those bytes gives the fields back"
+        );
+    }
+
+    /// A `PrivateMessage` is refused unless it is exactly whole: no
+    /// trailing byte, no truncation.
+    #[test]
+    fn a_private_message_is_refused_unless_it_is_exactly_whole() {
+        let message = PrivateMessage {
+            group_id: vec![7; 4].into(),
+            epoch: 9,
+            content_type: super::super::ContentType::Application,
+            authenticated_data: Vec::new().into(),
+            encrypted_sender_data: vec![8; 16].into(),
+            ciphertext: vec![9; 32].into(),
+        };
+        let good = message.tls_serialize_detached().expect("encode");
+
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert!(PrivateMessage::tls_deserialize_exact(&trailing).is_err());
+
+        assert!(PrivateMessage::tls_deserialize_exact(&good[..good.len() - 1]).is_err());
+
+        // content_type is the one enumerated field, and it governs a
+        // `select` in the plaintext the ciphertext holds.
+        let content_type_at = good.len()
+            - message.authenticated_data.tls_serialized_len()
+            - message.encrypted_sender_data.tls_serialized_len()
+            - message.ciphertext.tls_serialized_len()
+            - 1;
+        assert_eq!(good[content_type_at], 1, "the content_type sits here");
+        for bad in [0u8, 4, 255] {
+            let mut encoded = good.clone();
+            encoded[content_type_at] = bad;
+            assert!(
+                PrivateMessage::tls_deserialize_exact(&encoded).is_err(),
+                "content_type {bad} must be refused"
+            );
+        }
     }
 
     /// RFC 9420 §8.1: `NodeType` is `reserved(0)`, `leaf(1)`,
