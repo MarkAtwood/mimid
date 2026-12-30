@@ -352,6 +352,80 @@ fn partial_group_info_rejects_ratchet_tree_extension() {
     assert_eq!(reencode(&partial), unknown);
 }
 
+/// An encoded Extension with `extension_type` and `extension_data`.
+fn extension(extension_type: [u8; 2], data: &[u8]) -> Vec<u8> {
+    [&extension_type[..], &length_prefix(data.len()), data].concat()
+}
+
+/// RFC 9420 §13.1's table gives each extension type the messages it may
+/// appear in. A recognized type whose list lacks GI is a protocol
+/// violation in a GroupInfo, not an extension to ignore: §12.4.3.1 and
+/// §13.1 scope MUST-ignore to UNRECOGNIZED types (decision
+/// mimid-1wgh.394).
+#[test]
+fn partial_group_info_rejects_types_section_13_1_does_not_allow_in_one() {
+    for (extension_type, data, what) in [
+        // application_id(0x0001), LN only. Body: opaque application_id<V>.
+        ([0x00, 0x01], &[0x02, 0xaa, 0xbb][..], "application_id"),
+        // required_capabilities(0x0003), GC only. Body: three <V> lists.
+        (
+            [0x00, 0x03],
+            &[0x00, 0x00, 0x00][..],
+            "required_capabilities",
+        ),
+        // external_senders(0x0005), GC only. Body: ExternalSender<V>.
+        ([0x00, 0x05], &[0x00][..], "external_senders"),
+    ] {
+        let encoded = partial_group_info_with_extension(&extension(extension_type, data));
+        assert!(
+            PartialGroupInfo::tls_deserialize_exact(&encoded).is_err(),
+            "{what} must not be accepted in a GroupInfo"
+        );
+    }
+}
+
+/// external_pub(0x0004) is the one recognized GroupInfo extension mimid
+/// parses: RFC 9420 §12.4.3.3 gives its body as one `HPKEPublicKey
+/// external_pub`, itself an `opaque<V>`. A body that is not exactly
+/// that is refused, and a well-formed one round-trips.
+#[test]
+fn partial_group_info_parses_external_pub_strictly() {
+    let good = partial_group_info_with_extension(&extension(
+        [0x00, 0x04],
+        // opaque external_pub<V>, 4 bytes.
+        &[0x04, 0x01, 0x02, 0x03, 0x04],
+    ));
+    let partial = PartialGroupInfo::tls_deserialize_exact(&good).expect("decode");
+    assert_eq!(reencode(&partial), good);
+
+    for (bad, what) in [
+        (&[0x04, 0x01, 0x02, 0x03][..], "a length past the body"),
+        (&[0x02, 0x01, 0x02, 0x03][..], "a byte too many"),
+        (&[][..], "no body at all"),
+    ] {
+        let encoded = partial_group_info_with_extension(&extension([0x00, 0x04], bad));
+        assert!(
+            PartialGroupInfo::tls_deserialize_exact(&encoded).is_err(),
+            "external_pub with {what} must be refused"
+        );
+    }
+}
+
+/// RFC 9420 §13.5: a GREASE extension's `extension_data` "MAY have any
+/// contents selected by the sender", so its body is never parsed and
+/// the extension round-trips byte for byte.
+#[test]
+fn partial_group_info_keeps_grease_with_any_contents() {
+    for extension_type in [[0x0a, 0x0a], [0x1a, 0x1a]] {
+        for data in [&[][..], &[0xff][..], &[0x00, 0x01, 0x02, 0xfe, 0xff][..]] {
+            let encoded = partial_group_info_with_extension(&extension(extension_type, data));
+            let partial = PartialGroupInfo::tls_deserialize_exact(&encoded)
+                .unwrap_or_else(|error| panic!("{extension_type:?} {data:?}: {error}"));
+            assert_eq!(reencode(&partial), encoded);
+        }
+    }
+}
+
 #[test]
 fn partial_group_info_rejects_non_minimal_signature_length() {
     let encoded = [

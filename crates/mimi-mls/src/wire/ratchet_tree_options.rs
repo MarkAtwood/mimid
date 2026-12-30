@@ -2,8 +2,6 @@
 
 use std::io::Read;
 
-use openmls::extensions::{ExtensionType, Extensions};
-use openmls::messages::group_info::GroupInfo as OpenMlsGroupInfo;
 use tls_codec::{Deserialize, Serialize, VLBytes};
 
 use super::rfc9420::spec;
@@ -261,13 +259,16 @@ impl Deserialize for PartialGroupInfo {
         let ratchet_tree_presence =
             RatchetTreePresence::try_from(u8::tls_deserialize(&mut recorder)?)?;
         let (extensions, group_info_extensions) =
-            decode_canonical::<Extensions<OpenMlsGroupInfo>, _>(&mut recorder)?;
+            decode_canonical::<spec::GroupInfoExtensions, _>(&mut recorder)?;
         // ratchet-tree-options-02 §4 defines the list as the GroupInfo extensions "omitting
         // any ratchet_tree extension"; this reads that as forbidding one
-        // (decision mimid-1wgh.4.30).
+        // (decision mimid-1wgh.4.30). RFC 9420 §13.1 allows a
+        // ratchet_tree in a GroupInfo, so the refusal belongs here and
+        // not in the shared decoder, which keeps the rest of §13.1.
         if extensions
+            .0
             .iter()
-            .any(|extension| extension.extension_type() == ExtensionType::RatchetTree)
+            .any(|extension| extension.extension_type == spec::extension_type::RATCHET_TREE)
         {
             return Err(tls_codec::Error::DecodingError(
                 "PartialGroupInfo carries a ratchet_tree extension".to_owned(),

@@ -146,6 +146,109 @@ pub(crate) struct Extension {
     pub(crate) extension_data: VLBytes,
 }
 
+/// RFC 9420 §13.1's extension types, by the messages its table says
+/// each may appear in. `GI` is a GroupInfo's `extensions`.
+///
+/// Only the five RFC 9420 registers are named. A type outside them is
+/// unrecognized here, whatever another draft calls it, and §13.1 has a
+/// client "ignore all unrecognized extensions in the extensions field",
+/// so it is kept as received.
+pub(crate) mod extension_type {
+    /// `application_id(0x0001)`: LN only.
+    pub(crate) const APPLICATION_ID: u16 = 0x0001;
+    /// `ratchet_tree(0x0002)`: GI.
+    pub(crate) const RATCHET_TREE: u16 = 0x0002;
+    /// `required_capabilities(0x0003)`: GC only.
+    pub(crate) const REQUIRED_CAPABILITIES: u16 = 0x0003;
+    /// `external_pub(0x0004)`: GI.
+    pub(crate) const EXTERNAL_PUB: u16 = 0x0004;
+    /// `external_senders(0x0005)`: GC only.
+    pub(crate) const EXTERNAL_SENDERS: u16 = 0x0005;
+}
+
+/// A GroupInfo's `Extension extensions<V>`, decoded under RFC 9420
+/// §13.1 (decision mimid-1wgh.394).
+///
+/// The RFC separates three cases that are easy to collapse into one,
+/// and this type keeps them apart:
+///
+/// * An **unrecognized** type is kept as received and re-encodes byte
+///   for byte. §12.4.3.1 says "unknown extensions in
+///   GroupInfo.extensions MUST be ignored" and §13.1 repeats it. GREASE
+///   (§13.5), whose `extension_data` "MAY have any contents selected by
+///   the sender", arrives here.
+/// * A **recognized** type whose §13.1 row does not list GI is refused.
+///   `application_id` is LN only; `required_capabilities` and
+///   `external_senders` are GC only. MUST-ignore is scoped to
+///   unrecognized types, so one of these in a GroupInfo is a protocol
+///   violation, and a parse-time check fails closed.
+/// * A **duplicate** type is refused: §13.1 says a list of extensions
+///   "MUST NOT have more than one extension of any given type".
+///
+/// `external_pub` is the one recognized GroupInfo extension whose body
+/// this parses, and it parses it strictly: §12.4.3.3 gives the body as
+/// one `HPKEPublicKey external_pub`, itself an `opaque<V>`, so a body
+/// that is not exactly that is refused.
+///
+/// `ratchet_tree` is **allowed** here, because §13.1 allows it in a
+/// GroupInfo. ratchet-tree-options-02 §4 forbids it in a
+/// `PartialGroupInfo` in particular (decision mimid-1wgh.4.30), and
+/// that refusal stays with `PartialGroupInfo`, which is the type the
+/// rule is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GroupInfoExtensions(pub(crate) Vec<Extension>);
+
+impl tls_codec::Deserialize for GroupInfoExtensions {
+    fn tls_deserialize<R: std::io::Read>(bytes: &mut R) -> Result<Self, tls_codec::Error> {
+        let extensions = Vec::<Extension>::tls_deserialize(bytes)?;
+        let mut seen: Vec<u16> = Vec::with_capacity(extensions.len());
+        for extension in &extensions {
+            let extension_type = extension.extension_type;
+            if seen.contains(&extension_type) {
+                return Err(tls_codec::Error::DecodingError(format!(
+                    "duplicate extension type {extension_type:#06x} in a GroupInfo"
+                )));
+            }
+            seen.push(extension_type);
+            match extension_type {
+                extension_type::APPLICATION_ID
+                | extension_type::REQUIRED_CAPABILITIES
+                | extension_type::EXTERNAL_SENDERS => {
+                    return Err(tls_codec::Error::DecodingError(format!(
+                        "extension type {extension_type:#06x} may not appear in a GroupInfo \
+                         (RFC 9420 §13.1)"
+                    )));
+                }
+                extension_type::EXTERNAL_PUB => {
+                    VLBytes::tls_deserialize_exact(extension.extension_data.as_slice()).map_err(
+                        |_| {
+                            tls_codec::Error::DecodingError(
+                                "external_pub is not one HPKEPublicKey opaque<V>".to_owned(),
+                            )
+                        },
+                    )?;
+                }
+                // ratchet_tree, which §13.1 allows in a GroupInfo, and
+                // every unrecognized type, including GREASE.
+                _ => {}
+            }
+        }
+        Ok(Self(extensions))
+    }
+}
+
+impl tls_codec::Size for GroupInfoExtensions {
+    fn tls_serialized_len(&self) -> usize {
+        self.0.tls_serialized_len()
+    }
+}
+
+impl tls_codec::Serialize for GroupInfoExtensions {
+    fn tls_serialize<W: std::io::Write>(&self, writer: &mut W) -> Result<usize, tls_codec::Error> {
+        self.0.tls_serialize(writer)
+    }
+}
+
 /// RFC 9420 §7.2: the `select` on `LeafNode.leaf_node_source`, with the
 /// `LeafNodeSource` enum that chooses it.
 ///
