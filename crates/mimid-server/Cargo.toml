@@ -32,9 +32,12 @@ tokio-tungstenite = { workspace = true, features = ["connect", "handshake"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc", "sink"] }
 # Unpadded base64url bearer tokens (mimid-1wgh.11.1); already in the lockfile.
 base64.workspace = true
-# RFC 9421 Ed25519 request signatures (bead mimid-75nk.2); already in
-# the lockfile through OpenMLS.
-ed25519-dalek = "=2.2.0"
+# RFC 9421 Ed25519 request signatures (bead mimid-75nk.2). Version 3
+# to match mls-didwebvh, so the workspace carries one major: it is the
+# one that pulls curve25519-dalek 5.x, which has the fix for
+# RUSTSEC-2026-0620 (bead mimid-m1ka). Signing and verification only;
+# MLS credentials do not come through here.
+ed25519-dalek = "=3.0.0"
 # DNS-published provider keys (bead mimid-75nk.3): a validating stub
 # resolver; aws-lc-rs as elsewhere (decision mimid-1wgh.26).
 hickory-resolver = { version = "=0.26.3", features = ["dnssec-aws-lc-rs"] }

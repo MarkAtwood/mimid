@@ -59,7 +59,7 @@ ignore = [
     # Not applicable to the builds CI makes: the bug is only in the AVX-512
     # backend. The 5.0.0 instance was updated to 5.1.0, which is patched.
     # The remaining 4.1.3 (required by ed25519-dalek 2.2.0 and x25519-dalek
-    # 2.0.1 through OpenMLS, mls-rs and direct use in mimid-server) enables
+    # 2.0.1 through OpenMLS and mls-rs) enables
     # that backend only on nightly and has no fixed release: the advisory's
     # patched range is >=5.1.0. CI builds stable with RUSTFLAGS=-D warnings
     # only; the repo has no AVX-512/native build flags, no .cargo config and
@@ -67,13 +67,16 @@ ignore = [
     # pinned stable toolchain with no target-cpu or target_feature either.
     # A non-AVX-512 backend is used. Do not build with -C target-cpu=native
     # or target_feature=+avx512ifma,+avx512vl while 4.1.x remains.
-    # Three of the four roots of 4.1.3 go with mimid-mj94 and mimid-m1ka
-    # (openmls_basic_credential, openmls_rust_crypto, the mimid-server
-    # pin). The fourth, mls-rs-crypto-rustcrypto 0.22.1, is the
-    # independent-oracle dev-dependency and is in cargo deny's graph, so
-    # it would be the only reason left after both land.
+    # Of the four roots of 4.1.3, mimid-server's own pin is gone: bead
+    # mimid-m1ka moved it to ed25519-dalek 3, which takes
+    # curve25519-dalek 5.x. openmls_basic_credential and
+    # openmls_rust_crypto go with mimid-mj94. The last,
+    # mls-rs-crypto-rustcrypto 0.22.1, is the independent-oracle
+    # dev-dependency, pinned to a git rev and needing ed25519-dalek 2
+    # and x25519-dalek 2; cargo deny's graph includes dev-dependencies,
+    # so it will be the only reason left once mimid-mj94 lands.
     {
         id = "RUSTSEC-2026-0620",
-        reason = "AVX-512 backend unused: 5.0.0 updated to fixed 5.1.0; 4.1.3 has no fixed release (advisory patches >=5.1.0) and is required by ed25519-dalek 2.2.0 and x25519-dalek 2.0.1 (OpenMLS, mls-rs, mimid-server); 4.1.3 enables AVX-512 only on nightly, and CI/Containerfile release builds set no AVX-512/native flags (RUSTFLAGS=-D warnings only)",
+        reason = "AVX-512 backend unused: 5.0.0 updated to fixed 5.1.0; 4.1.3 has no fixed release (advisory patches >=5.1.0) and is required by ed25519-dalek 2.2.0 and x25519-dalek 2.0.1 (OpenMLS, and mls-rs as a dev-dependency; mimid-server is on ed25519-dalek 3 since bead mimid-m1ka); 4.1.3 enables AVX-512 only on nightly, and CI/Containerfile release builds set no AVX-512/native flags (RUSTFLAGS=-D warnings only)",
     },
 ]

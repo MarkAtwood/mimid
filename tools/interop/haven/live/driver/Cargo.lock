@@ -2269,7 +2269,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "der 0.8.2",
- "ed25519-dalek 2.2.0",
+ "ed25519-dalek 3.0.0",
  "futures-util",
  "hickory-resolver",
  "httpdate",
