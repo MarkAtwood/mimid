@@ -1,0 +1,27 @@
+{
+  "id": "mimid-1wgh.406",
+  "title": "Decision: an unknown credential type is opaque\u003cV\u003e, and emls should read it",
+  "description": "Mark, 2026-12-30, on the blocker bead mimid-xhtb.11.6.1 found while\nporting wire::MLSMessage onto emls under decision mimid-1wgh.405.\n\nTHE QUESTION\n\nemls decodes a Credential of a type it has no registered parser for by\nrefusing the message. mimid's did:webvh credential type is operator\nconfiguration ([didwebvh] credential_type, default 0xF013), and\nwire::MLSMessage decodes through tls_codec::Deserialize, which has\nnowhere to pass a run-time value. So mimid cannot tell emls the code\npoint at the place it needs it.\n\nTHE READING CHOSEN\n\nAn unknown credential type's body is one opaque\u003cV\u003e, and the library\nshould read it that way rather than refuse the message.\n\nRFC 9420 §5.3's Credential is a select with arms for basic and x509\nand no default, so strictly an unknown type has no defined encoding.\nBut both other Rust implementations read it: OpenMLS 0.9 and mls-rs\neach carry a credential as a type code and an opaque body they never\nlook inside, and draft-atwood-mls-didwebvh-credential-01 §The did:webvh\nCredential writes the convention down because it needed a wire form\nboth would carry (decision mimid-1wgh.4.81.8 adopted it).\n\n§13.5 says an unsupported Credential.credential_type will cause the\nenclosing message to be rejected. That stands, and it is a judgement\nat the point the credential is used, where the application knows which\ntypes it trusts; it is not a reason for the codec to make the message\nunreadable. A hub still has to read a Commit's clear header, and a\nrelay still has to re-encode bytes it must not alter.\n\nWHAT MIMID DOES ABOUT IT\n\nAsk emls to do the reading, rather than work around it: bead\nemls-pzqw.30, filed in the emls repository (commit ca77ebd there), one\nline in emls, which emls_didwebvh::register already writes\n(register_credential(ty, |r| r.opaque().map(|_| ()))). With it, the\nparked swap on branch xhtb-11-6-1-wip lands unchanged and mimid's wire\nlayer needs no code points at all.\n\nTHE TWO READINGS REJECTED, AND WHY\n\nA process-wide static in mimi-mls holding the credential type, set at\nstartup from config. Rejected: a global that must be set before the\nfirst decode or it silently takes the default, with every test harness\nthat uses a non-default code point having to remember it.\n\nThreading the code points through mimi-protocol's decoders, so\nMLSMessage stops being decoded through a bare tls_codec::Deserialize.\nNot rejected, but second: it is the fallback if emls declines.\nEighteen decode sites outside mimi-mls, three of them\nVec::\u003cMLSMessage\u003e::tls_deserialize through tls_codec's blanket impl,\nwhich would each need a hand-written vector reader. It is also the\nshape plan point 1(c) of mimid-xhtb.11.6 wants for the byte budget, so\nif it is taken the two should be one change.\n\nSTILL OPEN, SEPARATELY\n\nAn unknown proposal type. With emls the message no longer decodes at\nall, where today mimid's hub refuses it by policy and reports a reason.\nRFC 9420 §13.5 requires refusing it, so the new behaviour is the\nconforming one, but the refusal a hub reports to a client changes and\nmimid-server's hub_refusal_reasons reads it. Not decided here; it is\non mimid-xhtb.11.6.1.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-30T22:09:37.01761349Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-30T22:09:37.411054242Z",
+  "closed_at": "2026-12-30T22:09:37.411054242Z",
+  "close_reason": "Closed",
+  "labels": [
+    "decision"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.406",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-30T22:09:37.188117999Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}
