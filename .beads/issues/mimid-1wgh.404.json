@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.404",
+  "title": "The configuration reload logs once, where the asker is known",
+  "description": "Mark's call, 2026-12-29, working mimid-hehk.215's remaining site.\n\nTHE STATE IT FIXES\n\nThe agent's configuration reload runs in two layers. `Reloader::reload`\nis the inner one and runs for both REHASH and SIGHUP. `log_reloaded` is\nan outer wrapper that runs for SIGHUP only, because decision\nmimid-1wgh.140.10 said a signal has nobody to answer, so what REHASH\nwould have put in NOTICEs goes to the log instead.\n\nThat gave four names for two conditions, and which fired depended on\nwho asked:\n\n  file broken, SIGHUP   agent_config_reload_refused + config_reload_refused\n  file broken, REHASH   agent_config_reload_refused\n  applied, SIGHUP       agent_config_reloaded + config_reloaded\n  applied, REHASH       agent_config_reloaded\n\nNot a double count by name, which is what mimid-hehk.215 assumed: the\nnames differ. Two real faults instead.\n\nThe inner and outer lines each carry half the story.\n`agent_config_reload_refused` is rate limited and counted in\nmimid.refusals, because an IRC client can send REHASH as fast as it\nlikes; `config_reload_refused` carries `asked_by` and is not rate\nlimited at all. Keeping either one alone loses something real.\n\nAnd `asked_by` is the field that matters most on the line that would\nsurvive. An operator who sees a rate-limited\n`agent_config_reload_refused` cannot tell whether their own certbot\nhook found a broken file or a client is hammering REHASH. That is\nexactly the distinction the rate limiting exists for.\n\nTHE DECISION\n\nGive `Reload::reload` the asker, log once inside it, and delete\n`log_reloaded`.\n\n  agent_config_reload_refused  WARN, rate limited, asked_by, reason,\n                               suppressed. Every path.\n  agent_config_reloaded        INFO, asked_by, applied, needs_restart.\n                               Every path on which something changed.\n\nSilent when the file has not changed: that is not a state transition,\nand the user who asked is still answered by REHASH's NOTICE.\n\n`config_reloaded` and `config_reload_refused` retire. docs/agent.md's\nSIGHUP row names the two survivors.\n\nA successful REHASH is now logged, where before it logged nothing. The\nNOTICE answers the client that asked; the log is what an operator reads\nlater when behaviour changed. The logging skill treats those as\nindependent purposes, and logging refusals but not successes is\nbackwards for \"what changed the daemon\". It is also the shape the\nskill requires elsewhere: an accepted authentication is recorded at\nleast as severely as a rejected one.\n\nWHAT IT REOPENS\n\nmimid-irc took the cheaper fix on 2026-12-27, earlier under\nmimid-hehk.215: its outer refusal line was deleted and a comment in\ncrates/mimid-irc/src/main.rs accepted losing `asked_by`. That comment\ncomes out and mimid-irc takes the same parameter, so both programs\nhave one name per condition, every path logged, `asked_by` always\npresent and rate limiting wherever a client can drive the line.\n\n  irc_config_reload_refused  WARN, rate limited, asked_by, reason,\n                             suppressed. Every path.\n  irc_config_reloaded        INFO, asked_by, applied, needs_restart.\n                             Every path on which something changed.\n\nWHAT IT COSTS\n\nOne `\u0026str` parameter on `mimid_agent_irc::Reload::reload`, a public\ntrait with two implementors in this workspace (mimid-agent's and\nmimid-irc's `Reloader`) and three call sites: command.rs's `rehash`,\nand each program's SIGHUP arm. mimid-agent's `log_reloaded` and its\n`pub use` in lib.rs go, with the unit tests that drove it; the\nbehaviour they covered moves to tests over the trait impl.\n\nDecision mimid-1wgh.140.10 is not relitigated. It decided that a\nsignal's reload reports to the log because there is nobody to answer,\nand that a refusal logs the ConfigError variant's own wording and never\nthe source chain, which would quote a file line that can hold\n[tls.acme.acme_dns] password. Both still hold; what changes is that the\nlog line is written once, in the one place that knows the whole story,\ninstead of being assembled by whichever layer happened to see it.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-30T03:45:53.556892254Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-30T03:45:53.556892254Z",
+  "labels": [
+    "decision"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.404",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-30T03:45:53.61820622Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}
