@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.403",
+  "title": "Second-wave IRC client packs: three now, Textual when there is a Mac",
+  "description": "Mark approved the second-wave IRC client pack plan (epic mimid-b26j,\nresearched 2026-12-19, independently reviewed the same day) on\n2026-12-29, with one change: Textual is split out and waits for a Mac.\n\nTHE FOUR DECISIONS THE PLAN ASKED FOR\n\n1. Per-client mechanisms: APPROVED as written. HexChat Python\n   (hexchat.hook_command, hook_server(\"NOTICE\"), EAT_ALL/EAT_HEXCHAT,\n   addons/mimi_verbs.json); Textual POSIX /bin/sh mimi.sh; Halloy TOML\n   aliases plus native servers.mimid.reroute.notice; The Lounge\n   server-side JavaScript plugin (api.Commands.add(\"mimi\", ...),\n   client.runAsUser(\"/raw MIMID \" + line, target.chan.id)).\n\n2. Exact-byte boundaries found in review: APPROVED as written. Textual's\n   whitespace-split argv with empty fields preserved and \"$*\" under\n   IFS=' '; tabs become spaces and output is trimmed. Halloy aliases\n   normalize ASCII whitespace. The Lounge's pinned irc-framework\n   (9578e59 in 4.5.2, 807fa50 in 4.6.0-pre.2) rewrites a final argument\n   matching /^:|\\s/, which the plugin must refuse locally with a\n   service-query fallback rather than send different bytes. Halloy keeps\n   the explicit mimi-catalogue-all and mimi-devices-all forms.\n\n3. Node.js 22 node:test harness for The Lounge, run by a Rust wrapper\n   and failing (not skipping) when node is absent: APPROVED. This costs\n   less than the plan implies. node is already on this machine at\n   v22.23.1, and ubuntu-latest, the only runner in\n   .github/workflows/ci.yml, ships Node 22. CI installs no python3 or\n   perl setup step either; the first-wave Python and Perl wrappers just\n   use what the runner has, and the Node wrapper does the same. Failing\n   hard on a missing interpreter matches those wrappers.\n\n4. Real-client verification as a required delivery step, not a claim\n   made by offline tests: APPROVED, and it is the reason for the one\n   change below.\n\nTHE CHANGE: TEXTUAL WAITS FOR A MAC\n\nTextual is macOS-only. The plan's own citations say so --\nSources/App/Classes/IRC/IRCClient.m, AppleScript,\ncomponentsSeparatedByCharactersInSet -- and the development machine is\nLinux. So decision 4 cannot be met for Textual here by anyone.\n\nThat matters more for Textual than it would for another client, for two\nreasons.\n\nReal-client verification is not ceremony in this project. The first\nwave (closed epic mimid-1wgh.138.29) ran WeeChat 4.1.1 and irssi 1.4.5\nfor real on 2026-12-19, and the irssi run found and fixed a raw\n\"event notice\" target-prefix bug that the offline suite had missed. The\noffline suite was then corrected to model irssi's real signal arguments.\n\nAnd Textual is the client the plan is least sure about. Its whitespace\nbehaviour is derived entirely from reading Objective-C and Apple's\ndocumentation: empty fields survive\ncomponentsSeparatedByCharactersInSet, so \"$*\" with IFS=' ' preserves\nruns of spaces, while tabs become spaces and output is trimmed. The\nreview already corrected one wrong premise about precisely this. It is\nthe subtlest claim in the plan and the only one that cannot be\nobserved here.\n\nSo Textual gets its own sub-issue, labelled human, blocked on access to\na Mac running Textual 7.2.11. The alternative -- shipping it with its\nREADME marked \"verification pending\", which the plan's own rules allow\n-- drops the standard the first wave set at the one client where the\noffline tests are weakest, and nothing would later force the run.\n\nHexChat and Halloy are installable on Linux (neither is installed at the\nmoment). The Lounge self-hosts on Linux with the Node already present.\n\nALSO NOTED, NOT A CHANGE\n\nHexChat upstream is final and unmaintained (2.16.2), and The Lounge's\nplugin API is explicitly experimental with public docs that disagree\nwith stable source in two places. Both are worth building; neither is a\nstable target. The plan already requires each README to pin the tested\nversion and claim nothing beyond it, which is the right answer to both.\n\nCONSEQUENCES\n\nFive sub-issues under mimid-b26j, not four: the shared generator and\nharness work is its own bead, because the plan says it \"land[s] before\nor with the first pack\" and warns that two agents must not edit\nclient_pack.rs concurrently. The three buildable client packs are\nblocked on it. Textual is blocked on it too, and on a Mac.\n\ndocs/agent.md and clients/irc/README.md will name three packs when the\nfirst three land, and gain Textual when it does.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-30T03:39:32.38842726Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-30T03:39:32.38842726Z",
+  "labels": [
+    "decision"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.403",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-30T03:39:32.455209707Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}
