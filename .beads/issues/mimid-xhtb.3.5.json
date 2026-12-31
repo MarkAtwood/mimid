@@ -37,6 +37,14 @@
       "created_at": "2026-12-28T06:54:42.239827169Z",
       "created_by": "claude-code/6ef004e3",
       "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-xhtb.3.5",
+      "depends_on_id": "mimid-xhtb.3.8",
+      "type": "blocks",
+      "created_at": "2026-12-31T17:34:58.425034268Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
     }
   ]
 }

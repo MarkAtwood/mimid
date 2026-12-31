@@ -590,13 +590,45 @@ pub mod codec {
 /// `external_senders_of`'s bytes are read for a credential type code
 /// and never signed.
 ///
+/// # The one dependency, and the answer so far
+///
 /// What this module cannot see is which entry point emls used to build
-/// the `LeafNode` it is handed, and so whether
-/// `credential.to_bytes()` reproduces what arrived. That is the one
-/// place where mimid depends on emls's internal decode path, it is not
-/// checkable from here, and it is written down rather than assumed.
-/// mimid does not ship this backend yet; it must be settled before it
-/// does.
+/// the `LeafNode` it is handed, and so whether `credential.to_bytes()`
+/// reproduces what arrived.
+///
+/// Asked, and the answer is worse than "unknown" (the emls agent,
+/// 2026-12-31). emls's `Registry::decode` is `decode_exact_with`, the
+/// slice path, which has no re-encode check. So the natural, public,
+/// convenient entry point is the one WITHOUT the guarantee, and
+/// `decode_from_read` is the one with it. emls's own property test
+/// (`emls/tests/codec_properties.rs`) proves value to bytes to value,
+/// which is the other direction and does not imply this one: a
+/// decoder can accept a byte string no encoder would produce and
+/// normalise it. The `Reader`'s minimal-length rule (RFC 9420 §2.1.2)
+/// kills the main class of that, not all of it. emls has taken a bead
+/// to establish the property over the working-group corpus before
+/// documenting it.
+///
+/// What that means here, in order of certainty:
+///
+/// - **Nothing is exposed today.** `Group::new` is called only from
+///   this module's tests; no production path in mimid constructs one.
+///   Checked 2026-12-31, and the check is a grep away if that changes.
+/// - **This is a precondition on wiring the backend up**, not a
+///   detail to notice later. Bead mimid-xhtb.3.4.2 (the observer) and
+///   mimid-xhtb.3.5 (the member) both get their group state from
+///   emls's `HubGroup`, which decodes internally by a path mimid does
+///   not choose. Whoever takes those beads must establish which path
+///   that is before treating a re-encoding as received bytes, and
+///   must not assume this module's doc settled it.
+/// - **Where mimid does choose, it already chose correctly.**
+///   [`codec::canonical`] uses `decode_from_read`.
+///
+/// mimid signs and hashes bytes as received (AGENTS.md). If the
+/// answer for `HubGroup` turns out to be the slice path, this
+/// projection's premise fails and the design goes back to the two
+/// options Mark refused on 2026-12-27: a trait returning `Vec<u8>`,
+/// or asking emls to retain each credential's encoding.
 ///
 /// Two consequences mimid depends on, both tested below: a credential
 /// emls decoded re-encodes to the bytes it was decoded from, and a
