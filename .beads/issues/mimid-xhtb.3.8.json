@@ -1,0 +1,25 @@
+{
+  "id": "mimid-xhtb.3.8",
+  "title": "mimi-mls: establish which decode path HubGroup uses before treating an emls re-encoding as received bytes",
+  "description": "A precondition on wiring the emls backend up, filed so that it cannot\nbe rediscovered late. Blocks mimid-xhtb.3.4.2 (observer) and\nmimid-xhtb.3.5 (member).\n\nTHE RULE IT PROTECTS\n\nAGENTS.md: sign and hash the exact bytes as received, never\nre-encode before verifying.\n\nWHY THE EMLS BACKEND IS DIFFERENT FROM OPENMLS\n\nOpenMLS keeps received bytes: its Credential is a type code and an\nopaque serialized_content it never inspects. emls keeps the decoded\nvalue, and neither LeafNode nor PublicTree retains the encoding it\ncame from. So backend/emls.rs's view module hands out\ncredential.to_bytes(), a RE-ENCODING, as CredentialView::\ncredential_content. Mark decided that on 2026-12-27, against a trait\nreturning Vec\u003cu8\u003e and against asking emls to retain encodings.\n\nThat is sound only if emls's decode is lossless for the value in\nhand.\n\nWHAT WE NOW KNOW, AND IT IS NOT GOOD ENOUGH YET\n\nFrom the emls agent, 2026-12-31, with file and line:\n\n• check_canonical lives only in emls-codec/src/read.rs. Values from\n  decode_from_read are re-encoded during decoding and refused if the\n  encoding does not reproduce the input. That path has the guarantee.\n• emls's Registry::decode (registry.rs:1213) is decode_exact_with,\n  the slice path. It rejects non-minimal lengths (RFC 9420 §2.1.2)\n  and malformed values, but never re-encodes. That path does NOT\n  have the guarantee.\n• So emls's natural, public, convenient entry point is the one\n  without the check, and a decoded value carries no record of which\n  function produced it.\n• emls's property test (emls/tests/codec_properties.rs) proves value\n  to bytes to value. That is the other direction and does not imply\n  this one: a decoder can accept a byte string no encoder would\n  produce and normalise it. emls has taken a bead (emls-b4bo) to\n  establish bytes to value to bytes over the WG corpus before\n  documenting the guarantee.\n\nTHE QUESTION THIS BEAD CLOSES\n\nThe observer and the member both get their group state from emls's\nHubGroup, which decodes INTERNALLY by a path mimid does not choose.\nAsk emls which path that is, and get it in writing, before treating\nany re-encoding from a HubGroup-derived value as received bytes.\n\nIF THE ANSWER IS THE SLICE PATH\n\nThe projection's premise fails and the design goes back to the two\noptions Mark refused on 2026-12-27: a trait returning Vec\u003cu8\u003e, or\nasking emls to retain each credential's encoding. That is a decision\nfor Mark, not a fix to improvise. Do not paper over it by verifying\nsignatures against a re-encoding.\n\nNOTHING IS EXPOSED TODAY\n\nChecked 2026-12-31: view::Group::new is called only from\nbackend/emls.rs's own tests, and no production path in mimid\nconstructs one. The emls backend has neither an observer nor a\nmember yet, which is why this is a precondition and not an incident.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-31T17:34:57.413993085Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-31T17:34:57.413993085Z",
+  "labels": [
+    "architecture"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-xhtb.3.8",
+      "depends_on_id": "mimid-xhtb.3",
+      "type": "parent-child",
+      "created_at": "2026-12-31T17:34:57.620409887Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}
