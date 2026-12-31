@@ -590,83 +590,66 @@ pub mod codec {
 /// `external_senders_of`'s bytes are read for a credential type code
 /// and never signed.
 ///
-/// # The one dependency, and the answer so far
+/// # The one dependency, and where it stands
 ///
 /// What this module cannot see is which entry point emls used to build
 /// the `LeafNode` it is handed, and so whether `credential.to_bytes()`
 /// reproduces what arrived.
 ///
-/// Asked, and the answer is that the question had the wrong shape (the
-/// emls agent, 2026-12-31, verified here against emls's source).
+/// `check_canonical` lives only in `emls-codec`'s `read` module, and
+/// `decode_from_read` appears nowhere in emls's own library source:
+/// every decode emls does internally is `decode_exact`. The check also
+/// does not propagate inward through opaque extension data, which is
+/// where leaves come from. `Extensions::decode_ext`
+/// (`messages/extension.rs:52`) runs `decode_exact` over an
+/// extension's `extension_data`, and that is how a `ratchet_tree`
+/// extension becomes `LeafNode`s; decoding the outer `GroupInfo`
+/// through `decode_from_read` re-encodes and compares the outer value
+/// only, where `extension_data` is opaque `Bytes` that reproduces
+/// verbatim, so the check passes without looking inside. There is
+/// therefore no entry point mimid can pick that puts a *checked*
+/// guarantee on a leaf's credential.
 ///
-/// `check_canonical` lives only in `emls-codec`'s `read` module, so
-/// `decode_from_read` has the re-encode check and `decode_exact` does
-/// not. The first guess was that mimid should therefore pick the
-/// right entry point. It cannot, for two reasons:
+/// It does not need one. `emls/tests/messages.rs` takes each
+/// `messages.json` vector's received bytes, decodes with
+/// `decode_exact`, re-encodes and requires the input back, over 300
+/// cases, and `RatchetTree` and `LeafNode` are among the structures it
+/// does this to. That is the same operation as the inner decode above,
+/// so the slice path is proven lossless over the working-group corpus
+/// (verified here by reading that test, 2026-12-31).
 ///
-/// - `decode_from_read` appears nowhere in emls's own library source.
-///   The read path exists for callers; every decode emls does
-///   internally is `decode_exact`, `Registry::decode`
-///   (`registry.rs:1214`) included.
-/// - The guarantee does not propagate inward through opaque extension
-///   data, which is where credentials come from.
-///   `Extensions::decode_ext` (`messages/extension.rs:52`) runs
-///   `decode_exact` over an extension's `extension_data`, and that is
-///   how a `ratchet_tree` extension becomes `LeafNode`s. Decoding the
-///   outer `GroupInfo` through `decode_from_read` does not help:
-///   `check_canonical` re-encodes the outer value and compares, and
-///   at that level `extension_data` is opaque `Bytes` that reproduces
-///   verbatim, so the check passes without ever looking inside it.
-///   The decode that turns those bytes into leaves is a separate
-///   decode of a sub-slice and nothing covers it.
+/// Say it at that strength and no higher. Only the `read` path is
+/// lossless *by construction*. The slice path is **proven over the WG
+/// corpus, with non-minimal encodings rejected at the `Reader`** (RFC
+/// 9420 §2.1.2). What is not established is that no `Decode` impl
+/// anywhere would normalise some input outside that corpus. This is
+/// the same standard of evidence mimid accepted when bead
+/// mimid-xhtb.3.3 checked 21 vectors itself, so Mark's decision of
+/// 2026-12-27 stands.
 ///
-/// So there is no entry point mimid can choose that makes a
-/// re-encoding provably the received bytes. The property is very
-/// probably true and is not established: emls's own property test
-/// (`emls/tests/codec_properties.rs`) proves value to bytes to value,
-/// the other direction, which does not imply this one, because a
-/// decoder can accept a byte string no encoder would produce and
-/// normalise it. The `Reader`'s minimal-length rule (RFC 9420 §2.1.2)
-/// kills the main class of that, not all of it. emls has raised a
-/// bead to P1 to establish bytes to value to bytes over the
-/// working-group corpus.
+/// # The residual: mimid's own credential type is not in that corpus
 ///
-/// What that means here, in order of certainty:
+/// `messages.json` carries basic and x509 credentials. mimid's
+/// did:webvh credential (`0xF013` by default, and an operator may set
+/// another value) appears in no working-group vector, so nothing above
+/// covers the arm mimid actually ships.
 ///
-/// - **Nothing is exposed today.** `Group::new` is called only from
-///   this module's tests; no production path in mimid constructs one.
-///   Checked 2026-12-31, and the check is a grep away if that changes.
-/// - **This is a precondition on wiring the backend up**, not a
-///   detail to notice later. Bead mimid-xhtb.3.4.2 (the observer) and
-///   mimid-xhtb.3.5 (the member) are blocked on mimid-xhtb.3.8, which
-///   waits on emls establishing the property. It cannot be unblocked
-///   by picking a different call in mimid.
-/// - **Where mimid does choose, it already chose correctly.**
-///   [`codec::canonical`] uses `decode_from_read`.
+/// Inspection says it is the safe arm: an add-on type decodes to
+/// `Credential::Other { credential_type, body }` with `body` the
+/// opaque taken verbatim, length header included, so re-encoding
+/// writes back what it read and there is nothing parsed that could
+/// normalise. That is reasoning, not a test, and bead mimid-xhtb.3.8
+/// holds the test.
 ///
-/// mimid signs and hashes bytes as received (AGENTS.md). If the
-/// answer for `HubGroup` turns out to be the slice path, this
-/// projection's premise fails and the design goes back to the two
-/// options Mark refused on 2026-12-27: a trait returning `Vec<u8>`,
-/// or asking emls to retain each credential's encoding.
+/// It cannot be written yet, which is why it is a bead and not a line
+/// of code here: against the pinned emls 0.4.0 an unregistered
+/// credential type is *refused* at decode rather than kept as an
+/// opaque, so there is no way to round-trip one until either the
+/// release carrying emls's `e04ca35` lands or mimid can build a
+/// Registry and register a parser (bead mimid-xhtb.3.4.3).
 ///
-/// Two consequences mimid depends on, both tested below: a credential
-/// emls decoded re-encodes to the bytes it was decoded from, and a
-/// credential it would decode differently from OpenMLS is one it
-/// refuses rather than one it reports differently.
-///
-/// Mark decided this (2026-12-27), against changing the trait to return
-/// `Vec<u8>` and against asking emls to retain a copy of every leaf's
-/// credential encoding.
-///
-/// # What it costs
-///
-/// One pass over the tree per view, and per leaf: two key copies, the
-/// credential content, the listed proposal types and the
-/// `app_data_dictionary` entries. The views are short-lived — a check
-/// over a group or a staged Commit builds one, reads it and drops it —
-/// and the alternative inside this interface is a copy per call instead
-/// of a copy per view.
+/// Nothing is exposed meanwhile: `Group::new` is constructed only from
+/// this module's own tests, checked 2026-12-31.
 pub mod view {
     use std::collections::BTreeMap;
 
