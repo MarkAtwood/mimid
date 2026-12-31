@@ -596,18 +596,40 @@ pub mod codec {
 /// the `LeafNode` it is handed, and so whether `credential.to_bytes()`
 /// reproduces what arrived.
 ///
-/// Asked, and the answer is worse than "unknown" (the emls agent,
-/// 2026-12-31). emls's `Registry::decode` is `decode_exact_with`, the
-/// slice path, which has no re-encode check. So the natural, public,
-/// convenient entry point is the one WITHOUT the guarantee, and
-/// `decode_from_read` is the one with it. emls's own property test
+/// Asked, and the answer is that the question had the wrong shape (the
+/// emls agent, 2026-12-31, verified here against emls's source).
+///
+/// `check_canonical` lives only in `emls-codec`'s `read` module, so
+/// `decode_from_read` has the re-encode check and `decode_exact` does
+/// not. The first guess was that mimid should therefore pick the
+/// right entry point. It cannot, for two reasons:
+///
+/// - `decode_from_read` appears nowhere in emls's own library source.
+///   The read path exists for callers; every decode emls does
+///   internally is `decode_exact`, `Registry::decode`
+///   (`registry.rs:1214`) included.
+/// - The guarantee does not propagate inward through opaque extension
+///   data, which is where credentials come from.
+///   `Extensions::decode_ext` (`messages/extension.rs:52`) runs
+///   `decode_exact` over an extension's `extension_data`, and that is
+///   how a `ratchet_tree` extension becomes `LeafNode`s. Decoding the
+///   outer `GroupInfo` through `decode_from_read` does not help:
+///   `check_canonical` re-encodes the outer value and compares, and
+///   at that level `extension_data` is opaque `Bytes` that reproduces
+///   verbatim, so the check passes without ever looking inside it.
+///   The decode that turns those bytes into leaves is a separate
+///   decode of a sub-slice and nothing covers it.
+///
+/// So there is no entry point mimid can choose that makes a
+/// re-encoding provably the received bytes. The property is very
+/// probably true and is not established: emls's own property test
 /// (`emls/tests/codec_properties.rs`) proves value to bytes to value,
-/// which is the other direction and does not imply this one: a
+/// the other direction, which does not imply this one, because a
 /// decoder can accept a byte string no encoder would produce and
 /// normalise it. The `Reader`'s minimal-length rule (RFC 9420 §2.1.2)
-/// kills the main class of that, not all of it. emls has taken a bead
-/// to establish the property over the working-group corpus before
-/// documenting it.
+/// kills the main class of that, not all of it. emls has raised a
+/// bead to P1 to establish bytes to value to bytes over the
+/// working-group corpus.
 ///
 /// What that means here, in order of certainty:
 ///
@@ -616,11 +638,9 @@ pub mod codec {
 ///   Checked 2026-12-31, and the check is a grep away if that changes.
 /// - **This is a precondition on wiring the backend up**, not a
 ///   detail to notice later. Bead mimid-xhtb.3.4.2 (the observer) and
-///   mimid-xhtb.3.5 (the member) both get their group state from
-///   emls's `HubGroup`, which decodes internally by a path mimid does
-///   not choose. Whoever takes those beads must establish which path
-///   that is before treating a re-encoding as received bytes, and
-///   must not assume this module's doc settled it.
+///   mimid-xhtb.3.5 (the member) are blocked on mimid-xhtb.3.8, which
+///   waits on emls establishing the property. It cannot be unblocked
+///   by picking a different call in mimid.
 /// - **Where mimid does choose, it already chose correctly.**
 ///   [`codec::canonical`] uses `decode_from_read`.
 ///
