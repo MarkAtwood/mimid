@@ -90,7 +90,9 @@ pub use outbox::{
     OutboxLimits, OutboxRow, ShedFanout,
 };
 pub use peer_observation::{MAX_OBSERVED_PEERS, PeerObservation, RecordedObservation};
-pub use projection::{ChatRow, MessageChanges, MessageRow, MetadataUpdate, ProjectionCursor};
+pub use projection::{
+    ChatRow, MessageChanges, MessageRow, MetadataUpdate, OnDeletions, ProjectionCursor,
+};
 pub use retention::ExpiredEvents;
 pub use rooms::{RoomSnapshot, RoomTombstone};
 

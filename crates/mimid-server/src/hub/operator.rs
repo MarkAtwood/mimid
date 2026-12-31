@@ -69,6 +69,21 @@ use super::{Hub, HubError};
 /// room-policy-04 §8.1.3: the banned role.
 const BANNED_ROLE: u32 = 1;
 
+/// Whether a hub-proposed removal also bans the user.
+///
+/// The proposals that take the user out are the same either way; a ban
+/// adds the change of role (bead mimid-hehk.235: this was a `bool` that
+/// read as `remove_user(room, user, true)` at the call site).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// Take the user out of the room.
+    Remove,
+    /// Take them out and set their role to the banned role, 1
+    /// (room-policy-04 §8.1.3), so they cannot be added back while it
+    /// stands.
+    Ban,
+}
+
 /// What a hub-proposed removal was asked for, which is all that
 /// distinguishes them: the proposals are the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,8 +107,9 @@ impl Cause {
 }
 
 impl Hub {
-    /// Removes `user` from the hosted room `room_id`, or with `ban` bans
-    /// them (role 1), by the hub's own proposals: see the module docs.
+    /// Removes `user` from the hosted room `room_id`, and with
+    /// [`Removal::Ban`] bans them (role 1), by the hub's own proposals:
+    /// see the module docs.
     /// Returns the TLS-encoded `UpdateRoomResponse` the hub gave its own
     /// proposals, as [`Hub::update`] does. They are judged as any member's
     /// are, so the answer is `notAllowed` where the removal would take a
@@ -111,9 +127,9 @@ impl Hub {
         &self,
         room_id: &str,
         user: &[u8],
-        ban: bool,
+        removal: Removal,
     ) -> Result<Vec<u8>, HubError> {
-        self.propose_removal(room_id, user, ban, Cause::Operator)
+        self.propose_removal(room_id, user, removal, Cause::Operator)
             .await
     }
 
@@ -126,7 +142,7 @@ impl Hub {
         &self,
         room_id: &str,
         user: &[u8],
-        ban: bool,
+        removal: Removal,
         cause: Cause,
     ) -> Result<Vec<u8>, HubError> {
         let (request, user_index) = {
@@ -166,7 +182,7 @@ impl Hub {
                     );
                 }
             }
-            let update = if ban {
+            let update = if removal == Removal::Ban {
                 ParticipantListUpdate {
                     changed_role_participants: vec![UserindexRolePair {
                         user_index: index,
@@ -215,7 +231,7 @@ impl Hub {
                 name: "hub_removal_proposed",
                 room_id,
                 user_index = user_index,
-                ban,
+                ban = removal == Removal::Ban,
                 cause = cause.as_str(),
                 "hub proposed a user's removal"
             );
@@ -223,7 +239,7 @@ impl Hub {
             // Hub::update logged the reason at DEBUG.
             tracing::debug!(
                 room_id,
-                ban,
+                ban = removal == Removal::Ban,
                 cause = cause.as_str(),
                 "the hub refused its own removal proposals"
             );

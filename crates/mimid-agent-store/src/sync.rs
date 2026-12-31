@@ -154,6 +154,7 @@ use crate::record::{
     Room, RoomStatus as Status, Sender, SubjectSet,
 };
 use crate::report::KeptFrank;
+use crate::self_state::receive::Arrived;
 use crate::state::State;
 use crate::store::Store;
 
@@ -1258,8 +1259,10 @@ impl Store {
             // message ID, so it is not stored twice.
             // The self room's messages go to the self-state path, never
             // to a record (crate::self_state::receive).
-            Event::Message(message) if self.take_self_room_message(agent, &message, false) => {}
-            Event::Sent(message) if self.take_self_room_message(agent, &message, true) => {}
+            Event::Message(message)
+                if self.take_self_room_message(agent, &message, Arrived::FromAnotherDevice) => {}
+            Event::Sent(message)
+                if self.take_self_room_message(agent, &message, Arrived::SentHere) => {}
             Event::Message(message) => {
                 self.store_message(agent, *message, false, prefetched, report, changes)
                     .await;

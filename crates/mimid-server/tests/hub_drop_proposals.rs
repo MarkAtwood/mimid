@@ -26,7 +26,7 @@ use mimi_protocol::UpdateResult;
 use mimi_protocol::components::apply_commit_op;
 use mimi_room_policy::{Capability, RoleData};
 use mimid_server::config::Domain;
-use mimid_server::hub::{Hub, HubError};
+use mimid_server::hub::{Hub, HubError, Removal};
 use mls_rs::MlsMessage;
 use tower::ServiceExt;
 use update::*;
@@ -178,10 +178,16 @@ async fn remove_user_after_dropping_a_pending_leave() {
         UpdateResult::Success { .. }
     ));
 
-    let refused = hub.remove_user(ROOM_ID, BOB, false).await.unwrap();
+    let refused = hub
+        .remove_user(ROOM_ID, BOB, Removal::Remove)
+        .await
+        .unwrap();
     assert_eq!(response(&refused).0, UpdateResult::NotAllowed);
     assert_eq!(hub.drop_pending_proposals(ROOM_ID).await.unwrap(), (1, 1));
-    let proposed = hub.remove_user(ROOM_ID, BOB, false).await.unwrap();
+    let proposed = hub
+        .remove_user(ROOM_ID, BOB, Removal::Remove)
+        .await
+        .unwrap();
     assert!(matches!(
         response(&proposed).0,
         UpdateResult::Success { .. }

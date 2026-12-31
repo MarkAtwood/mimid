@@ -83,7 +83,7 @@ use mimid_agent_store::record::{Key, RoomStatus};
 use crate::conn::{Session, VERSION, Wire, one_line};
 use crate::line::{Line, Out, echoed};
 use crate::names::{
-    Held, SERVICE_NICK, SERVICE_USER, fold, is_channel_name, is_nick, is_service_nick,
+    Attempt, Held, SERVICE_NICK, SERVICE_USER, fold, is_channel_name, is_nick, is_service_nick,
     parse_user_address, parse_user_uri,
 };
 use crate::render::server_time;
@@ -1346,7 +1346,7 @@ impl Session {
             self.leave_in_progress_answer(target, uri);
             return;
         }
-        self.shared.names().joining_catalogue(uri, true);
+        self.shared.names().joining_catalogue(uri, Attempt::Started);
         let store = self.store();
         match store.join_catalogue_room(uri).await {
             Ok(room) => {
@@ -1359,7 +1359,7 @@ impl Session {
             // A leave that began while the join was being asked about:
             // still no second join (bead mimid-1wgh.138.28).
             Err(_) if self.leave_in_progress(uri) => {
-                self.shared.names().joining_catalogue(uri, false);
+                self.shared.names().joining_catalogue(uri, Attempt::Failed);
                 self.leave_in_progress_answer(target, uri);
             }
             Err(error) if error.refused_by_hub_or_policy() => {
@@ -1367,7 +1367,7 @@ impl Session {
                     // The state before the names (crate::locks).
                     let mut state = self.shared.store.state();
                     let mut names = self.shared.names();
-                    names.joining_catalogue(uri, false);
+                    names.joining_catalogue(uri, Attempt::Failed);
                     names.release_left(&mut state, uri);
                 }
                 self.server_notice_cut(&format!(
@@ -1382,7 +1382,7 @@ impl Session {
                 self.host(target).await;
             }
             Err(error) => {
-                self.shared.names().joining_catalogue(uri, false);
+                self.shared.names().joining_catalogue(uri, Attempt::Failed);
                 self.numeric(
                     "403",
                     &[
@@ -1408,7 +1408,7 @@ impl Session {
     /// failure 403 (decision mimid-1wgh.343 item 7), alike in process and
     /// over the front-end socket (decision mimid-1wgh.348).
     async fn join_catalogue(&mut self, target: &str, uri: &str) {
-        self.shared.names().joining_catalogue(uri, true);
+        self.shared.names().joining_catalogue(uri, Attempt::Started);
         let store = self.store();
         match store.join_catalogue_room(uri).await {
             Ok(room) => {
@@ -1419,7 +1419,7 @@ impl Session {
                 self.save().await;
             }
             Err(error) => {
-                self.shared.names().joining_catalogue(uri, false);
+                self.shared.names().joining_catalogue(uri, Attempt::Failed);
                 if error.refused_by_hub_or_policy() {
                     self.numeric(
                         "473",
@@ -1449,7 +1449,7 @@ impl Session {
     /// `target`; whether it was accepted. The room's JOIN comes when the
     /// room arrives, under the name the invite held, if any (§7.13).
     async fn accept(&mut self, number: u64, target: &str) -> bool {
-        self.shared.names().accepting(number, true);
+        self.shared.names().accepting(number, Attempt::Started);
         let room = self
             .shared
             .store
@@ -1473,7 +1473,7 @@ impl Session {
                 true
             }
             Err(error) => {
-                self.shared.names().accepting(number, false);
+                self.shared.names().accepting(number, Attempt::Failed);
                 // Outside the agent's process "no such invite" would be
                 // a claim about an invite the agent was not asked about
                 // (decision mimid-1wgh.301).

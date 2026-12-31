@@ -628,6 +628,18 @@ pub struct Was {
     pub at: u64,
 }
 
+/// Whether a join or an accept is under way, so the name is its room's,
+/// or has failed, so whatever held it holds it again (bead
+/// mimid-hehk.235: this was a `bool`, and `joining_catalogue(uri,
+/// false)` read as its opposite).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attempt {
+    /// Under way.
+    Started,
+    /// Failed.
+    Failed,
+}
+
 /// What a held channel name stands for ([`Names::held`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Held {
@@ -1331,9 +1343,10 @@ impl Names {
 
     /// Marks the name held for catalogue room `uri`, or for left room
     /// `uri`, as its room's while the user joins it ([`Held::Joining`]),
-    /// or, with `joining` false, as the catalogue's or the left room's
-    /// again (the join failed).
-    pub fn joining_catalogue(&mut self, uri: &str, joining: bool) {
+    /// or, with [`Attempt::Failed`], as the catalogue's or the left
+    /// room's again.
+    pub fn joining_catalogue(&mut self, uri: &str, attempt: Attempt) {
+        let joining = attempt == Attempt::Started;
         if let Some(folded) = self.hold_of(uri)
             && let Some(hold) = self.held.get_mut(&folded)
         {
@@ -1430,11 +1443,12 @@ impl Names {
             .or_else(|| hold.left.is_some().then(|| Held::Left(hold.room.clone())))
     }
 
-    /// Marks the name of pending invite `number`, if it holds one, as its
-    /// room's while the user accepts it, or, with `accepted` false, as the
-    /// invite's again (accepting failed). A room being joined keeps the
-    /// name until it arrives, though the invite is gone.
-    pub fn accepting(&mut self, number: u64, accepted: bool) {
+    /// Marks the name of pending invite `number`, if it holds one, as
+    /// its room's while the user accepts it, or, with
+    /// [`Attempt::Failed`], as the invite's again. A room being joined
+    /// keeps the name until it arrives, though the invite is gone.
+    pub fn accepting(&mut self, number: u64, attempt: Attempt) {
+        let accepted = attempt == Attempt::Started;
         let Some(uri) = self.invites.get(&number).and_then(|i| i.room.clone()) else {
             return;
         };
@@ -2063,7 +2077,7 @@ mod tests {
 
         // Accepted: the name stays held, for the room, after the invite
         // is gone; then the room takes it.
-        names.accepting(1, true);
+        names.accepting(1, Attempt::Started);
         assert_eq!(names.held("#Bside"), Some(Held::Joining));
         names.forget_invite(1);
         assert_eq!(names.held("#Bside"), Some(Held::Joining));
@@ -2074,8 +2088,8 @@ mod tests {
         assert_eq!(r.ext["irc"], json!({"channel": "#Bside"}));
 
         // Accepting failed: the invite holds it again.
-        names.accepting(2, true);
-        names.accepting(2, false);
+        names.accepting(2, Attempt::Started);
+        names.accepting(2, Attempt::Failed);
         assert_eq!(names.held("#q2"), Some(Held::Invite(2)));
         // Gone without being accepted (refused elsewhere): the name is
         // free again.
@@ -2619,9 +2633,9 @@ mod tests {
 
         // Joining: a second JOIN of the name waits; a failed join gives
         // it back to the catalogue.
-        names.joining_catalogue(CLUB, true);
+        names.joining_catalogue(CLUB, Attempt::Started);
         assert_eq!(names.held("#ClubHouse"), Some(Held::Joining));
-        names.joining_catalogue(CLUB, false);
+        names.joining_catalogue(CLUB, Attempt::Failed);
         assert_eq!(
             names.held("#ClubHouse"),
             Some(Held::Catalogue(CLUB.to_owned()))
@@ -2729,9 +2743,9 @@ mod tests {
         assert_eq!(again.held("#lobby"), Some(Held::Left(lobby.to_owned())));
 
         // Joining: a second JOIN waits; a failure gives it back.
-        names.joining_catalogue(lobby, true);
+        names.joining_catalogue(lobby, Attempt::Started);
         assert_eq!(names.held("#lobby"), Some(Held::Joining));
-        names.joining_catalogue(lobby, false);
+        names.joining_catalogue(lobby, Attempt::Failed);
         assert_eq!(names.held("#lobby"), Some(Held::Left(lobby.to_owned())));
 
         // Back in: the room takes the name again.

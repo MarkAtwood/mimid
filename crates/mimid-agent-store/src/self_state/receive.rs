@@ -42,19 +42,30 @@ use mimid_agent_core::{Agent, ReceivedMessage};
 use super::codec::{Op, SELF_STATE_MEDIA_TYPE, SelfState, Snapshot, Version, VersionedEntry};
 use crate::Store;
 
+/// Which way a self-room message reached the store (bead
+/// mimid-hehk.235: this was a `bool`, passed as `false` and `true` on
+/// adjacent lines of [`Store::sync`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Arrived {
+    /// `Event::Message`: another of the user's devices sent it.
+    FromAnotherDevice,
+    /// `Event::Sent`: this device sent it.
+    SentHere,
+}
+
 impl Store {
     /// Takes `message` if it came in one of the user's self rooms, and
     /// returns whether it did: then the caller makes no record of it. A
     /// self-state body from the user is merged into the self-state table
     /// and applied to the records when the agent has `[self_room]
     /// enabled`, if its leaf may write; anything else is dropped.
-    /// `sent_here`: this device sent it (`Event::Sent`).
     pub(crate) fn take_self_room_message(
         &self,
         agent: &Agent,
         message: &ReceivedMessage,
-        sent_here: bool,
+        arrived: Arrived,
     ) -> bool {
+        let sent_here = arrived == Arrived::SentHere;
         if !agent.is_self_room(&message.room).unwrap_or(false) {
             return false;
         }

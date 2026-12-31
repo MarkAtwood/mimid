@@ -219,7 +219,7 @@ pub(super) fn check_group(
     ] {
         if let Some(bytes) = observer.component(id) {
             limits
-                .component(id, bytes, true)
+                .component(id, bytes, crate::limits::Shape::Whole)
                 .map_err(HubError::FieldTooLong)?;
         }
     }

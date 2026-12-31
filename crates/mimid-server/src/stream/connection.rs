@@ -128,7 +128,7 @@ use super::upgrade::{self, HelloGuard};
 use super::{
     ASSET_URL_TEMPLATE, CIPHER_SUITES, MAX_KEY_PACKAGE_LIFETIME, OpError, Refusal, StreamState,
 };
-use crate::store::ConsentDecision;
+use crate::store::{ConsentDecision, OnDeletions};
 
 /// How long the client has to send its `ClientHello`. INVENTED, NOT FROM
 /// SPEC (decision mimid-1wgh.73).
@@ -1053,7 +1053,7 @@ impl Connection {
                     .await
             }
             Start::Since(since) => match projection
-                .message_changes_since(&self.account, &since, None, false)
+                .message_changes_since(&self.account, &since, None, OnDeletions::Refuse)
                 .await
             {
                 Ok(Some(changes)) => projection
@@ -1133,7 +1133,12 @@ impl Connection {
         }
         let projection = &self.state.0.projection;
         let changes = match projection
-            .message_changes_since(&self.account, &subscription.position, None, true)
+            .message_changes_since(
+                &self.account,
+                &subscription.position,
+                None,
+                OnDeletions::ListTheNewOnes,
+            )
             .await
         {
             Ok(Some(changes)) => changes,

@@ -539,7 +539,7 @@ async fn propose_cascade(hub: &Hub, parent_id: &str, cascade: Vec<(String, Vec<V
                 .propose_removal(
                     &child,
                     &user,
-                    false,
+                    super::Removal::Remove,
                     super::operator::Cause::ParentDependent,
                 )
                 .await
@@ -989,7 +989,9 @@ fn stage_commit(
             component_id,
             op: AppDataOp::Update(bytes),
         } = &proposal.kind
-            && let Err(too_long) = hub.limits.component(*component_id, bytes, false)
+            && let Err(too_long) =
+                hub.limits
+                    .component(*component_id, bytes, crate::limits::Shape::Update)
         {
             tracing::debug!(
                 room_id,
@@ -1382,7 +1384,9 @@ fn stage_proposals(
             component_id,
             op: AppDataOp::Update(bytes),
         } = &kind
-            && let Err(too_long) = hub.limits.component(*component_id, bytes, false)
+            && let Err(too_long) =
+                hub.limits
+                    .component(*component_id, bytes, crate::limits::Shape::Update)
         {
             tracing::debug!(
                 room_id,

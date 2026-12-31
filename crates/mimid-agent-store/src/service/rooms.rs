@@ -44,7 +44,7 @@
 use mimid_agent_core::with_causes;
 
 use super::catalogue::label;
-use super::leave::active_room;
+use super::leave::{Named, active_room};
 use super::{Caller, parse_duration, show_duration};
 use crate::action::{MemberChanges, Outcome};
 use crate::content::BodyType;
@@ -162,7 +162,7 @@ pub(super) fn invites<C: Caller + Send>(caller: &mut C) {
 /// `expire <room> [<duration> or off]` (docs/design/agent-frontends.md
 /// §7.21): shows or sets the room's local expiry policy.
 pub(super) async fn expire<C: Caller + Send>(caller: &mut C, name: &str, duration: Option<&str>) {
-    let Some((key, uri)) = active_room(caller, name, true) else {
+    let Some((key, uri)) = active_room(caller, name, Named::RoomOrOtherUser) else {
         return;
     };
     let room = shown(caller, &uri);
@@ -206,7 +206,7 @@ pub(super) async fn expire<C: Caller + Send>(caller: &mut C, name: &str, duratio
 /// `burn <room> <text>` (docs/design/agent-frontends.md §7.22): sends
 /// `text` with burnOnRead.
 pub(super) async fn burn<C: Caller + Send>(caller: &mut C, name: &str, text: &str) {
-    let Some((key, uri)) = active_room(caller, name, true) else {
+    let Some((key, uri)) = active_room(caller, name, Named::RoomOrOtherUser) else {
         return;
     };
     let room = shown(caller, &uri);
@@ -236,7 +236,7 @@ pub(super) async fn call<C: Caller + Send>(
     url: &str,
     description: &str,
 ) {
-    let Some((key, uri)) = active_room(caller, name, true) else {
+    let Some((key, uri)) = active_room(caller, name, Named::RoomOrOtherUser) else {
         return;
     };
     let room = shown(caller, &uri);
@@ -266,7 +266,7 @@ pub(super) async fn call<C: Caller + Send>(
 /// no codes yet, decision mimid-1wgh.5.32), and the rest a note. A
 /// message that kept nothing cannot be reported, and says so.
 pub(super) async fn report<C: Caller + Send>(caller: &mut C, name: &str, rest: &[&str]) {
-    let Some((room_key, uri)) = active_room(caller, name, true) else {
+    let Some((room_key, uri)) = active_room(caller, name, Named::RoomOrOtherUser) else {
         return;
     };
     let store = caller.store();
@@ -312,20 +312,29 @@ pub(super) async fn report<C: Caller + Send>(caller: &mut C, name: &str, rest: &
     }
 }
 
-/// `remove <room> <users>` or, if `kick`, `kick <room> <users>`
-/// (decision mimid-1wgh.182): `users` are comma-separated, each as the
-/// front end names a user. `remove` takes each off the participant list
-/// with every device (room-policy-04 §8.1.2 `canRemoveParticipant`);
-/// `kick` takes every device out and leaves them participants (§8.1.2
-/// `canKick`). Nothing is sent unless every name names a user.
+/// Which of the two commands takes the users out (bead mimid-hehk.235:
+/// this was a `bool`, passed as `false` and `true` on adjacent lines).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TakeOut {
+    /// `remove`: off the participant list with every device
+    /// (room-policy-04 §8.1.2 `canRemoveParticipant`).
+    Remove,
+    /// `kick`: every device out, still a participant (§8.1.2 `canKick`).
+    Kick,
+}
+
+/// `remove <room> <users>` or `kick <room> <users>` (decision
+/// mimid-1wgh.182): `users` are comma-separated, each as the front end
+/// names a user. Nothing is sent unless every name names a user.
 pub(super) async fn take_out<C: Caller + Send>(
     caller: &mut C,
-    kick: bool,
+    which: TakeOut,
     name: &str,
     users: &str,
 ) {
+    let kick = which == TakeOut::Kick;
     let command = if kick { "kick" } else { "remove" };
-    let Some((key, uri)) = active_room(caller, name, false) else {
+    let Some((key, uri)) = active_room(caller, name, Named::Room) else {
         return;
     };
     let room = shown(caller, &uri);
@@ -381,7 +390,7 @@ pub(super) async fn take_out<C: Caller + Send>(
 /// is sent, since receivers drop an edit from anyone but the original
 /// sender (§9.3); so is one deleted here or retracted.
 pub(super) async fn edit<C: Caller + Send>(caller: &mut C, name: &str, id: &str, text: &str) {
-    let Some((room_key, uri)) = active_room(caller, name, true) else {
+    let Some((room_key, uri)) = active_room(caller, name, Named::RoomOrOtherUser) else {
         return;
     };
     let room = shown(caller, &uri);
@@ -430,7 +439,7 @@ pub(super) async fn edit<C: Caller + Send>(caller: &mut C, name: &str, id: &str,
 /// default the first, served by the agent's HTTP listener behind an HMAC
 /// (bead mimid-i0id.9; docs/design/agent-frontends.md §7.30).
 pub(super) fn link<C: Caller + Send>(caller: &mut C, name: &str, id: &str, index: Option<usize>) {
-    let Some((room_key, uri)) = active_room(caller, name, true) else {
+    let Some((room_key, uri)) = active_room(caller, name, Named::RoomOrOtherUser) else {
         return;
     };
     let store = caller.store();

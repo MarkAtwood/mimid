@@ -47,7 +47,7 @@ use mimid_server::directory::directory;
 use mimid_server::follower::Follower;
 use mimid_server::http::router;
 use mimid_server::hub::Hub;
-use mimid_server::limits::FieldLimits;
+use mimid_server::limits::{FieldLimits, Shape};
 use mimid_server::peer::PeerClient;
 use mimid_server::store::{ConsentKey, NewKeyPackage, Store};
 use serde_json::{Value, json};
@@ -536,12 +536,12 @@ fn role_name_outcomes_are_mimids() {
     };
     assert!(
         limits
-            .component(ROLES_LIST, &get("jt-role-01"), true)
+            .component(ROLES_LIST, &get("jt-role-01"), Shape::Whole)
             .is_ok()
     );
     assert!(
         limits
-            .component(ROLES_LIST, &get("jt-role-02"), true)
+            .component(ROLES_LIST, &get("jt-role-02"), Shape::Whole)
             .is_err()
     );
 }

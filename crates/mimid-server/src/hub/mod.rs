@@ -104,6 +104,7 @@ use crate::store::{RoomSnapshot, Store, StoreError};
 use fanout::FanoutHandle;
 pub use key_material::{LocalKeyMaterial, LocalKeyMaterialError, LocalKeyMaterialFuture};
 use keys::HubSigningKey;
+pub use operator::Removal;
 pub use state::normalized_uri;
 pub(crate) use state::{
     identity_domain, normalized_for_lookup, note_non_user_uri, room_uri_domain, user_uri_domain,

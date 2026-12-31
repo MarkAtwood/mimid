@@ -48,7 +48,7 @@
 use mimid_agent_core::with_causes;
 
 use super::catalogue::label;
-use super::leave::room_named;
+use super::leave::{Named, Wanted, room_named};
 use super::{Caller, Dialect, RoomName};
 use crate::catalogue::scan;
 use crate::record::{Invite, Key, RoomStatus};
@@ -247,7 +247,9 @@ pub(super) async fn decline<C: Caller + Send>(caller: &mut C, name: &str) {
 
 /// `delete-local <room>`: the record and what is in it deleted here.
 pub(super) async fn delete_local<C: Caller + Send>(caller: &mut C, name: &str) {
-    let Some((key, uri, status)) = room_named(caller, name, true, false) else {
+    let Some((key, uri, status)) =
+        room_named(caller, name, Named::RoomOrOtherUser, Wanted::AnyStatus)
+    else {
         return;
     };
     // Named before the record goes: a front end's name goes with it.
@@ -283,7 +285,8 @@ pub(super) async fn delete_local<C: Caller + Send>(caller: &mut C, name: &str) {
 
 /// `forget-read <room>`: the room's read positions deleted here.
 pub(super) async fn forget_read<C: Caller + Send>(caller: &mut C, name: &str) {
-    let Some((key, uri, _)) = room_named(caller, name, true, false) else {
+    let Some((key, uri, _)) = room_named(caller, name, Named::RoomOrOtherUser, Wanted::AnyStatus)
+    else {
         return;
     };
     let room = label(caller, &uri);

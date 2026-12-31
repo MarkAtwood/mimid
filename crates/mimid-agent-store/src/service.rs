@@ -1924,8 +1924,12 @@ async fn run_inner<'a, C: Caller + Send>(
         Command::Rekey(room) => calls::rekey(caller, room).await,
         Command::MediaSecret(room) => calls::media_secret(caller, room).await,
         Command::Report { room, rest } => rooms::report(caller, room, &rest).await,
-        Command::Remove { room, nicks } => rooms::take_out(caller, false, room, nicks).await,
-        Command::Kick { room, nicks } => rooms::take_out(caller, true, room, nicks).await,
+        Command::Remove { room, nicks } => {
+            rooms::take_out(caller, rooms::TakeOut::Remove, room, nicks).await
+        }
+        Command::Kick { room, nicks } => {
+            rooms::take_out(caller, rooms::TakeOut::Kick, room, nicks).await
+        }
         Command::Link { room, msgid, index } => rooms::link(caller, room, msgid, index),
         Command::Edit { room, msgid, text } => rooms::edit(caller, room, msgid, text).await,
         Command::Usage(line) => caller.say(&line),

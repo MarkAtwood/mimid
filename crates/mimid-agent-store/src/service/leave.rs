@@ -65,28 +65,49 @@ pub fn usage(command: &str, room: &str, user: &str) -> String {
     )
 }
 
-/// The key and URI of the active room `name` names: a room URI, a
-/// number of the last `catalogue` listing, the front end's name for a
-/// room, or, if `direct`, the other user of a one-to-one room. `None`
-/// after saying why it names none.
+/// What a service command's `<room>` word may name (bead
+/// mimid-hehk.235: these were two `bool`s, and every call passed
+/// literals).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Named {
+    /// A room: its URI, a number of the last `catalogue` listing, or the
+    /// front end's name for it.
+    Room,
+    /// Any of those, or the other user of a one-to-one room.
+    RoomOrOtherUser,
+}
+
+/// Which rooms a service command's `<room>` word may find.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Wanted {
+    /// A room this device is in.
+    Active,
+    /// A room with a record here whatever its status, one that is not
+    /// active preferred for a one-to-one room.
+    AnyStatus,
+}
+
+/// The key and URI of the active room `name` names. `None` after saying
+/// why it names none.
 pub(super) fn active_room<C: Caller + Send>(
     caller: &mut C,
     name: &str,
-    direct: bool,
+    named: Named,
 ) -> Option<(Key, String)> {
-    room_named(caller, name, direct, true).map(|(key, uri, _)| (key, uri))
+    room_named(caller, name, named, Wanted::Active).map(|(key, uri, _)| (key, uri))
 }
 
-/// As [`active_room`], of a room with a record here in any status if not
-/// `active`, one that is not active preferred for a one-to-one room;
-/// with the record's status.
+/// As [`active_room`], with `wanted` saying which rooms count, and with
+/// the record's status.
 pub(super) fn room_named<C: Caller + Send>(
     caller: &mut C,
     name: &str,
-    direct: bool,
-    active: bool,
+    named: Named,
+    wanted: Wanted,
 ) -> Option<(Key, String, RoomStatus)> {
-    let wanted = |status: RoomStatus| !active || status == RoomStatus::Active;
+    let direct = named == Named::RoomOrOtherUser;
+    let active = wanted == Wanted::Active;
+    let status_ok = |status: RoomStatus| !active || status == RoomStatus::Active;
     let store = caller.store();
     let uri = if let Some(uri) = scan::room_uri(name) {
         Some(uri)
@@ -110,7 +131,7 @@ pub(super) fn room_named<C: Caller + Send>(
                 .state()
                 .rooms
                 .values()
-                .find(|r| wanted(r.status) && scan::room_uri(&r.uri).as_ref() == Some(&uri))
+                .find(|r| status_ok(r.status) && scan::room_uri(&r.uri).as_ref() == Some(&uri))
                 .map(|r| r.key.clone());
             let Some(key) = found else {
                 caller.say(&format!("you are not in {uri}"));
@@ -172,7 +193,7 @@ fn unplugged_direct_room(store: &crate::Store, user: &str) -> Option<Key> {
 
 /// `leave <room>`: off the participant list, with every device.
 pub(super) async fn leave<C: Caller + Send>(caller: &mut C, name: &str) {
-    let Some((key, uri)) = active_room(caller, name, true) else {
+    let Some((key, uri)) = active_room(caller, name, Named::RoomOrOtherUser) else {
         return;
     };
     let room = label(caller, &uri);
@@ -198,7 +219,7 @@ pub(super) async fn leave<C: Caller + Send>(caller: &mut C, name: &str) {
 
 /// `unplug <room>`: every device out of the group, still a participant.
 pub(super) async fn unplug<C: Caller + Send>(caller: &mut C, name: &str) {
-    let Some((key, uri)) = active_room(caller, name, true) else {
+    let Some((key, uri)) = active_room(caller, name, Named::RoomOrOtherUser) else {
         return;
     };
     let room = label(caller, &uri);
@@ -238,7 +259,9 @@ pub(super) async fn unplug<C: Caller + Send>(caller: &mut C, name: &str) {
 
 /// `plug <room>`: this device back into a room it unplugged.
 pub(super) async fn plug<C: Caller + Send>(caller: &mut C, name: &str) {
-    let Some((key, uri, status)) = room_named(caller, name, true, false) else {
+    let Some((key, uri, status)) =
+        room_named(caller, name, Named::RoomOrOtherUser, Wanted::AnyStatus)
+    else {
         return;
     };
     let room = label(caller, &uri);

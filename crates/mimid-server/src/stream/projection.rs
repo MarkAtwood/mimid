@@ -53,7 +53,7 @@ use sha2::{Digest, Sha256};
 
 use super::auth::Account;
 use crate::hub::{Hub, RoomTexts};
-use crate::store::{ChatRow, MessageRow, ProjectionCursor, Store, StoreError};
+use crate::store::{ChatRow, MessageRow, OnDeletions, ProjectionCursor, Store, StoreError};
 
 /// An internal failure of the projection. Its text carries no user data.
 #[derive(Debug, thiserror::Error)]
@@ -199,8 +199,8 @@ impl Projection {
 
     /// The Messages created since the state `since`, in log order, and
     /// the new state; `None` when the changes cannot be calculated (a
-    /// state that does not parse, one ahead of the account's, or one from
-    /// before a deletion unless `past_deletions`:
+    /// state that does not parse, one ahead of the account's, or one
+    /// from before a deletion that `on_deletions` refuses:
     /// [`Store::projection_message_changes`]).
     ///
     /// # Errors
@@ -211,14 +211,14 @@ impl Projection {
         account: &Account,
         since: &str,
         max_changes: Option<u64>,
-        past_deletions: bool,
+        on_deletions: OnDeletions,
     ) -> Result<Option<MessageChangesView>, ProjectionError> {
         let Some(since) = parse_message_state(since) else {
             return Ok(None);
         };
         Ok(self
             .store
-            .projection_message_changes(account.user().as_str(), since, max_changes, past_deletions)
+            .projection_message_changes(account.user().as_str(), since, max_changes, on_deletions)
             .await?
             .map(|changes| MessageChangesView {
                 created: changes.created,

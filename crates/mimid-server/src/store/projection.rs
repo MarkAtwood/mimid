@@ -118,6 +118,20 @@ pub struct MessageRow {
     pub bytes: Vec<u8>,
 }
 
+/// What [`Store::projection_message_changes`] does when events were
+/// deleted since its `since` cursor (bead mimid-hehk.235: this was a
+/// `bool` named `past_deletions`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnDeletions {
+    /// Refuse, with `None`. That is what a `/changes` needs: it would
+    /// have to list the deleted ones as destroyed, and cannot.
+    Refuse,
+    /// List the new Messages and leave the deleted ones out. That suits
+    /// a follower that has every Message up to `since` and needs only
+    /// the new ones (the live stream's subscription).
+    ListTheNewOnes,
+}
+
 /// What [`Store::projection_message_changes`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageChanges {
@@ -520,11 +534,7 @@ impl Store {
     /// differs; decision mimid-1wgh.83), or the second set alone exceeds
     /// `max_changes`.
     ///
-    /// With `past_deletions`, deletions since `since` are not a reason for
-    /// `None`: the new Messages are listed and the deleted ones left out.
-    /// That suits a follower that has every Message up to `since` and
-    /// needs only the new ones (the live stream's subscription), not a
-    /// `/changes`, which would have to list the deleted ones as destroyed.
+    /// `on_deletions` says what a deletion since `since` does.
     ///
     /// # Errors
     ///
@@ -535,8 +545,9 @@ impl Store {
         user_uri: &str,
         since: ProjectionCursor,
         max_changes: Option<u64>,
-        past_deletions: bool,
+        on_deletions: OnDeletions,
     ) -> Result<Option<MessageChanges>, StoreError> {
+        let past_deletions = on_deletions == OnDeletions::ListTheNewOnes;
         let mut tx = self.reader.begin().await?;
         let mut current = cursor(&mut tx, user_uri).await?;
         let deleted = since.gone != current.gone;

@@ -35,6 +35,16 @@ pub const DEFAULT_MAX_DESCRIPTION_OCTETS: usize = 4096;
 /// The default URI limit, in octets.
 pub const DEFAULT_MAX_URI_OCTETS: usize = 2048;
 
+/// What a component's bytes are, for [`FieldLimits::component`] (bead
+/// mimid-hehk.235: this was a `bool` named `whole`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    /// An `AppDataUpdate`'s `update`: the change alone.
+    Update,
+    /// The component's whole data, as at room creation.
+    Whole,
+}
+
 /// The three limits, in octets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FieldLimits {
@@ -108,9 +118,8 @@ impl FieldLimits {
         Self::check(field, value, self.uri)
     }
 
-    /// Checks an AppDataUpdate's `update` for `component_id`, or a
-    /// component's whole data when `whole` is true (room creation). Only
-    /// the components with limited fields are read; a value that does not
+    /// Checks a component's `bytes` for `component_id`. Only the
+    /// components with limited fields are read; a value that does not
     /// decode passes here and is refused where it is decoded.
     ///
     /// # Errors
@@ -120,8 +129,9 @@ impl FieldLimits {
         &self,
         component_id: ComponentID,
         bytes: &[u8],
-        whole: bool,
+        shape: Shape,
     ) -> Result<(), TooLong> {
+        let whole = shape == Shape::Whole;
         match component_id {
             PARTICIPANT_LIST if whole => {
                 if let Ok(data) = ParticipantListData::tls_deserialize_exact(bytes) {
@@ -200,10 +210,14 @@ mod tests {
     fn role_name_and_description_limits() {
         let limits = FieldLimits::default();
         let at = "n".repeat(1024);
-        assert!(limits.component(ROLES_LIST, &roles(&at, ""), false).is_ok());
+        assert!(
+            limits
+                .component(ROLES_LIST, &roles(&at, ""), Shape::Update)
+                .is_ok()
+        );
         let over = "n".repeat(1025);
         assert_eq!(
-            limits.component(ROLES_LIST, &roles(&over, ""), false),
+            limits.component(ROLES_LIST, &roles(&over, ""), Shape::Update),
             Err(TooLong {
                 field: "role_name",
                 len: 1025,
@@ -213,7 +227,7 @@ mod tests {
         let long = "d".repeat(4097);
         assert_eq!(
             limits
-                .component(ROLES_LIST, &roles("member", &long), true)
+                .component(ROLES_LIST, &roles("member", &long), Shape::Whole)
                 .map_err(|e| e.field),
             Err("role_description")
         );
@@ -252,7 +266,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             limits
-                .component(PARTICIPANT_LIST, &update, false)
+                .component(PARTICIPANT_LIST, &update, Shape::Update)
                 .map_err(|e| e.field),
             Err("participant user")
         );
@@ -261,7 +275,11 @@ mod tests {
     #[test]
     fn undecodable_and_unlimited_components_pass() {
         let limits = FieldLimits::default();
-        assert!(limits.component(ROLES_LIST, b"\xff\xff", false).is_ok());
-        assert!(limits.component(0x7777, &[0; 9000], false).is_ok());
+        assert!(
+            limits
+                .component(ROLES_LIST, b"\xff\xff", Shape::Update)
+                .is_ok()
+        );
+        assert!(limits.component(0x7777, &[0; 9000], Shape::Update).is_ok());
     }
 }

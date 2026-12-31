@@ -44,7 +44,7 @@
 //! [`Store::change_role`]: crate::Store::change_role
 
 use super::catalogue::label;
-use super::leave::active_room;
+use super::leave::{Named, active_room};
 use mimid_agent_core::with_causes;
 
 use super::{Caller, parse_duration, shown_time};
@@ -100,7 +100,7 @@ fn room_and_user<C: Caller + Send>(
     name: &str,
     user: &str,
 ) -> Option<(Key, String, String)> {
-    let (key, uri) = active_room(caller, name, false)?;
+    let (key, uri) = active_room(caller, name, Named::Room)?;
     let user = caller.user(user)?;
     Some((key, uri, user))
 }
@@ -237,7 +237,7 @@ pub(super) async fn role<C: Caller + Send>(
     user: Option<&str>,
     role: &str,
 ) {
-    let Some((key, uri)) = active_room(caller, name, false) else {
+    let Some((key, uri)) = active_room(caller, name, Named::Room) else {
         return;
     };
     let room = label(caller, &uri);

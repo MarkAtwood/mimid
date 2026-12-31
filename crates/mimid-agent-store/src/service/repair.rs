@@ -42,7 +42,7 @@ use mimid_agent_core::with_causes;
 
 use super::Caller;
 use super::catalogue::label;
-use super::leave::active_room;
+use super::leave::{Named, active_room};
 use crate::action::Outcome;
 
 /// The most KeyPackages one `key-packages publish` publishes. INVENTED
@@ -172,7 +172,7 @@ fn grouped(bytes: &[u8]) -> String {
 
 /// `epoch <room>`.
 pub(super) async fn epoch<C: Caller + Send>(caller: &mut C, name: &str) {
-    let Some((key, uri)) = active_room(caller, name, true) else {
+    let Some((key, uri)) = active_room(caller, name, Named::RoomOrOtherUser) else {
         return;
     };
     let room = label(caller, &uri);
@@ -197,7 +197,7 @@ pub(super) async fn epoch<C: Caller + Send>(caller: &mut C, name: &str) {
 
 /// `resync <room>`.
 pub(super) async fn resync<C: Caller + Send>(caller: &mut C, name: &str) {
-    let Some((key, uri)) = active_room(caller, name, true) else {
+    let Some((key, uri)) = active_room(caller, name, Named::RoomOrOtherUser) else {
         return;
     };
     let room = label(caller, &uri);

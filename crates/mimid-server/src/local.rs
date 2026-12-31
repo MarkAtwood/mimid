@@ -1104,7 +1104,12 @@ async fn remove_user(
     let Json(RemoveUser { user, ban }) = body;
     let removal = crate::hub::to_completion({
         let (hub, room_id) = (Arc::clone(&hub), room_id.clone());
-        async move { hub.remove_user(&room_id, user.as_bytes(), ban).await }
+        let removal = if ban {
+            crate::hub::Removal::Ban
+        } else {
+            crate::hub::Removal::Remove
+        };
+        async move { hub.remove_user(&room_id, user.as_bytes(), removal).await }
     });
     match removal.await {
         Ok(answer) => {

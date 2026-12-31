@@ -22,7 +22,7 @@ mod update;
 
 use mimi_protocol::UpdateResult;
 use mimi_protocol::components::apply_commit_op;
-use mimid_server::hub::{Hub, HubError};
+use mimid_server::hub::{Hub, HubError, Removal};
 
 use common::*;
 use update::{
@@ -95,7 +95,9 @@ async fn a_departure_from_the_parent_cascades_into_the_child() {
     assert_eq!(listed(&hub, CHILD_ID).await, [ALICE, BOB]);
 
     // bob leaves the parent: the operator's removal, committed by alice.
-    hub.remove_user(ROOM_ID, BOB, false).await.unwrap();
+    hub.remove_user(ROOM_ID, BOB, Removal::Remove)
+        .await
+        .unwrap();
     commit_pending(&store, &hub, &mut parent, ROOM_ID, 1).await;
     assert_eq!(listed(&hub, ROOM_ID).await, [ALICE], "bob left the parent");
 

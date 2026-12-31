@@ -73,11 +73,22 @@ pub fn trust_of(trust: SenderTrust) -> Trust {
     }
 }
 
+/// What the owner's comparison has established about a contact, beside
+/// its devices' Trust values (bead mimid-hehk.235: three `bool`
+/// parameters in a row, where a swap compiled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Comparison {
+    /// There is a comparison code for the contact at all.
+    pub has_code: bool,
+    /// That code covers the contact, not only the owner.
+    pub covers_contact: bool,
+    /// The owner verified the contact (decision mimid-1wgh.282).
+    pub verified: bool,
+}
+
 /// A contact's `trust` (draft-atwood-jmap-chat-00 §ChatContact), the
 /// first rule that applies over its devices' Trust values `devices`
-/// (`None`: no end-to-end view of them), whether its code covers the
-/// contact (`covers_contact`), whether there is a code at all, and
-/// whether the owner verified the contact (`verified`):
+/// (`None`: no end-to-end view of them) and the owner's `comparison`:
 ///
 /// 1. `invalid` when any device is;
 /// 2. `changed` when any device is;
@@ -91,12 +102,12 @@ pub fn trust_of(trust: SenderTrust) -> Trust {
 ///
 /// Absent when there is no end-to-end view of the devices and no code.
 #[must_use]
-pub fn summary(
-    devices: Option<&[Trust]>,
-    has_code: bool,
-    covers_contact: bool,
-    verified: bool,
-) -> Option<Trust> {
+pub fn summary(devices: Option<&[Trust]>, comparison: Comparison) -> Option<Trust> {
+    let Comparison {
+        has_code,
+        covers_contact,
+        verified,
+    } = comparison;
     if devices.is_none() && !has_code {
         return None;
     }
@@ -152,9 +163,11 @@ pub fn contact_props(state: &State, person: &record::Person) -> Map<String, Valu
     let covers = view.code.as_ref().map(|c| c.covers);
     let trust = summary(
         trusts.as_deref(),
-        view.code.is_some(),
-        matches!(covers, Some(Covers::Both | Covers::Contact)),
-        view.verified,
+        Comparison {
+            has_code: view.code.is_some(),
+            covers_contact: matches!(covers, Some(Covers::Both | Covers::Contact)),
+            verified: view.verified,
+        },
     );
     let mut props = Map::new();
     props.insert(
@@ -405,8 +418,15 @@ mod tests {
     #[test]
     fn the_summary_takes_the_first_rule_that_applies() {
         use Trust::{Changed, Invalid, ProviderVouched as Pv, Unverified, Verified};
-        let s = |d: &[Trust], code: bool, covers: bool, verified: bool| {
-            summary(Some(d), code, covers, verified)
+        let s = |d: &[Trust], has_code: bool, covers_contact: bool, verified: bool| {
+            summary(
+                Some(d),
+                Comparison {
+                    has_code,
+                    covers_contact,
+                    verified,
+                },
+            )
         };
         assert_eq!(
             s(&[Verified, Changed, Invalid], true, true, true),
@@ -422,9 +442,18 @@ mod tests {
         assert_eq!(s(&[Pv, Pv], true, false, false), Some(Pv));
         assert_eq!(s(&[Pv, Unverified], true, false, false), Some(Unverified));
         // No end-to-end view and no code: absent.
-        assert_eq!(summary(None, false, false, false), None);
+        assert_eq!(summary(None, Comparison::default()), None);
         // A code covering only the owner, and no device seen.
-        assert_eq!(summary(None, true, false, false), Some(Unverified));
+        assert_eq!(
+            summary(
+                None,
+                Comparison {
+                    has_code: true,
+                    ..Comparison::default()
+                }
+            ),
+            Some(Unverified)
+        );
         assert_eq!(s(&[], true, false, false), Some(Unverified));
     }
 }

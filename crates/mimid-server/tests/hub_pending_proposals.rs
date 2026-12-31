@@ -35,7 +35,7 @@ use common::*;
 use mimi_mls::tls_codec::Serialize;
 use mimi_protocol::UpdateResult;
 use mimi_room_policy::{BaseRoomPolicy, Capability, Role, RoleData, SingleSourceRoleChangeTargets};
-use mimid_server::hub::Hub;
+use mimid_server::hub::{Hub, Removal};
 use mimid_server::store::Store;
 use mls_rs::client_builder::MlsConfig;
 use mls_rs::{Group, MlsMessage};
@@ -554,7 +554,10 @@ async fn operator_removal_below_a_role_minimum_is_refused() {
             base_room_policy(),
         )
         .await;
-        let answer = hub.remove_user(ROOM_ID, BOB, false).await.unwrap();
+        let answer = hub
+            .remove_user(ROOM_ID, BOB, Removal::Remove)
+            .await
+            .unwrap();
         let (result, description) = response(&answer);
         assert_eq!(
             matches!(result, UpdateResult::Success { .. }),

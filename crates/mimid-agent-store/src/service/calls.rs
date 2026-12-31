@@ -31,7 +31,7 @@ use base64::Engine as _;
 
 use mimid_agent_core::{SignalKind, with_causes};
 
-use super::leave::active_room;
+use super::leave::{Named, active_room};
 use super::{Caller, catalogue::label};
 use crate::action::CallOptions;
 
@@ -61,7 +61,7 @@ async fn save<C: Caller + Send>(caller: &mut C) {
 /// inviting the named users, or everyone in it when none are named
 /// ([`crate::Store::start_call`]).
 pub(super) async fn start_call<C: Caller + Send>(caller: &mut C, room: &str, among: Option<&str>) {
-    let Some((parent, parent_uri)) = active_room(caller, room, true) else {
+    let Some((parent, parent_uri)) = active_room(caller, room, Named::RoomOrOtherUser) else {
         return;
     };
     let among = match among {
@@ -112,7 +112,7 @@ pub(super) async fn call_signal<C: Caller + Send>(
     kind: SignalKind,
     sdp: &str,
 ) {
-    let Some((key, uri)) = active_room(caller, room, true) else {
+    let Some((key, uri)) = active_room(caller, room, Named::RoomOrOtherUser) else {
         return;
     };
     let room = shown(caller, &uri);
@@ -133,7 +133,7 @@ pub(super) async fn call_signal<C: Caller + Send>(
 /// Commit, so every member derives a fresh media secret
 /// ([`crate::Store::rekey`]).
 pub(super) async fn rekey<C: Caller + Send>(caller: &mut C, room: &str) {
-    let Some((key, uri)) = active_room(caller, room, true) else {
+    let Some((key, uri)) = active_room(caller, room, Named::RoomOrOtherUser) else {
         return;
     };
     let room = shown(caller, &uri);
@@ -155,7 +155,7 @@ pub(super) async fn media_secret<C: Caller + Send>(caller: &mut C, room: &str) {
         caller.say(NO_STORED_MEDIA_SECRET);
         return;
     }
-    let Some((key, uri)) = active_room(caller, room, true) else {
+    let Some((key, uri)) = active_room(caller, room, Named::RoomOrOtherUser) else {
         return;
     };
     let room = shown(caller, &uri);
