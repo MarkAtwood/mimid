@@ -1385,11 +1385,13 @@ impl Store {
             return false;
         }
         record.delivery = Delivery::Delivered;
-        record.accepted_at = received.accepted_at;
         // As for a message this device sent: its arrival is the hub's
         // acceptance (record::Message::received_at).
         record.received_at = received.accepted_at;
         record.sender_msg_id = sender_msg_id(received.accepted_at, &received.message_id);
+        // The acceptance time orders history, so it is set through the
+        // state, which moves the index with it (bead mimid-hehk.208).
+        state.set_accepted_at(key, received.accepted_at);
         true
     }
 

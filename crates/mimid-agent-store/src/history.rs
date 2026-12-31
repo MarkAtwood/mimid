@@ -15,10 +15,14 @@
 //!
 //! # Limitations
 //!
-//! - A page is read from the records in memory, every message of the room
-//!   looked at once per page.
+//! - A page is read from the records in memory, through the index of the
+//!   room's messages in hub order ([`State::messages_in`]): it costs the
+//!   page, and the messages next to it that are not shown, rather than
+//!   every message the store holds.
 //! - The hub's time orders messages across rooms and providers only as
 //!   well as the hub's clock; within one room it is the hub's order.
+
+use std::ops::Bound;
 
 use crate::action::ActionError;
 use crate::record::{Key, Message};
@@ -117,48 +121,63 @@ pub fn page(
     if record.is_none() && !state.is_system_chat(room) {
         return Err(ActionError::NoSuchRoom(room.to_owned()));
     }
-    let mut shown: Vec<&Message> = state
-        .messages
-        .values()
-        .filter(|m| m.room == room)
-        .filter(|m| !m.deleted.is_some_and(|d| !d.for_all))
-        // A send still queued has no place in hub order yet (bead
-        // mimid-7n7n.19).
-        .filter(|m| m.delivery.is_delivered())
-        .filter(|m| crate::expiry::deadline(m, record, &state.user).is_none_or(|at| at > now))
-        .collect();
-    shown.sort_by_key(|m| (m.accepted_at, m.seq));
-    let order = |m: &Message| (m.accepted_at, m.seq);
-    // The index of the first message after the point, for each side.
-    let split = match point {
-        Point::Edge => match direction {
-            Direction::Before => shown.len(),
-            Direction::After => 0,
-        },
+    // What a front end may show (see the module documentation).
+    let shown = |m: &Message| {
+        !m.deleted.is_some_and(|d| !d.for_all)
+            // A send still queued has no place in hub order yet (bead
+            // mimid-7n7n.19).
+            && m.delivery.is_delivered()
+            && crate::expiry::deadline(m, record, &state.user).is_none_or(|at| at > now)
+    };
+    // Where the point falls in hub order, as a bound on the page: a page
+    // after a Point::Message starts with the message after it, and one
+    // before ends with the message before it, while a Point::Time is held
+    // by the page after it and not by the page before it.
+    let bound = match point {
+        Point::Edge => None,
         Point::Message(key) => {
-            let at = shown
-                .iter()
-                .position(|m| m.key == *key)
+            let at = state
+                .messages
+                .get(key)
+                .filter(|m| m.room == room && shown(m))
                 .ok_or_else(|| ActionError::NoSuchMessage(key.clone()))?;
-            match direction {
-                Direction::Before => at,
-                Direction::After => at + 1,
-            }
+            Some(Bound::Excluded((at.accepted_at, at.seq)))
         }
-        Point::Time(t) => shown.partition_point(|m| order(m) < (*t, 0)),
+        Point::Time(t) => Some(match direction {
+            Direction::Before => Bound::Excluded((*t, 0)),
+            Direction::After => Bound::Included((*t, 0)),
+        }),
     };
-    let (from, to, more) = match direction {
-        Direction::Before => {
-            let from = split.saturating_sub(limit);
-            (from, split, from > 0)
-        }
-        Direction::After => {
-            let to = split.saturating_add(limit).min(shown.len());
-            (split, to, to < shown.len())
-        }
+    let range = match (direction, bound) {
+        (Direction::Before, Some(bound)) => (Bound::Unbounded, bound),
+        (Direction::After, Some(bound)) => (bound, Bound::Unbounded),
+        (_, None) => (Bound::Unbounded, Bound::Unbounded),
     };
+    // One past the page says whether there is more beyond it.
+    let wanted = limit.saturating_add(1);
+    let messages = state.messages_in(room, range);
+    let mut found: Vec<Message> = match direction {
+        Direction::Before => messages
+            .rev()
+            .filter(|m| shown(m))
+            .take(wanted)
+            .cloned()
+            .collect(),
+        Direction::After => messages
+            .filter(|m| shown(m))
+            .take(wanted)
+            .cloned()
+            .collect(),
+    };
+    let more = found.len() > limit;
+    if more {
+        found.pop();
+    }
+    if direction == Direction::Before {
+        found.reverse();
+    }
     Ok(Page {
-        messages: shown[from..to].iter().map(|m| (*m).clone()).collect(),
+        messages: found,
         more,
     })
 }

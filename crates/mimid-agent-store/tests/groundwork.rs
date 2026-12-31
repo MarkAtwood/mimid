@@ -1596,6 +1596,11 @@ async fn history_pages_in_hub_order() {
     assert!(!bodies(&before).contains(&"m4") && bodies(&before).contains(&"m3"));
     let after = page(Point::Time(at), Direction::After, 1);
     assert_eq!(bodies(&after), ["m4"]);
+    // A page of none still says whether there is more past the point.
+    let none = page(Point::Message(key("m2")), Direction::Before, 0);
+    assert_eq!((bodies(&none), none.more), (Vec::new(), true));
+    let none = page(Point::Message(key("m1")), Direction::Before, 0);
+    assert_eq!((bodies(&none), none.more), (Vec::new(), false));
 
     // Deleted here, deleted here only, retracted.
     bob.delete_message(&key("m2"));

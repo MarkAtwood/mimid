@@ -168,16 +168,17 @@ pub fn read_op(state: &State, position: &ReadPosition, read_at: u64) -> Option<R
     let room = state.rooms.get(&position.room)?;
     let last = state.messages.get(position.message.as_ref()?)?;
     let upto = (last.accepted_at, last.seq);
+    // The last message up to the position that has one, found by walking
+    // the room's history index back from the position rather than every
+    // message the store holds (bead mimid-hehk.208).
     let named = state
-        .messages
-        .values()
-        .filter(|m| m.room == position.room && (m.accepted_at, m.seq) <= upto)
-        .filter_map(|m| m.mimi_id.map(|id| (m.accepted_at, m.seq, id)))
-        .max_by_key(|(accepted_at, seq, _)| (*accepted_at, *seq))?;
+        .messages_in(&position.room, ..=upto)
+        .rev()
+        .find_map(|m| m.mimi_id.map(|id| (m.accepted_at, id)))?;
     Some(Read {
         room: room.uri.clone(),
         accepted_at: named.0,
-        message_id: mimi_content::MessageId(named.2.0),
+        message_id: mimi_content::MessageId(named.1.0),
         read_at,
     })
 }

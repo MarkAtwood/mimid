@@ -320,12 +320,14 @@ impl Store {
         else {
             return;
         };
-        let covered = |m: &crate::record::Message| {
-            m.room == room && m.mimi_id.is_some_and(|id| (m.accepted_at, id.0) <= upto)
-        };
+        let covered =
+            |m: &crate::record::Message| m.mimi_id.is_some_and(|id| (m.accepted_at, id.0) <= upto);
+        // Nothing the room accepted after the mark's time can be covered,
+        // so the room's history index bounds both reads and neither walks
+        // the other rooms (bead mimid-hehk.208).
+        let upto_room = (mark.accepted_at, u64::MAX);
         let unread: Vec<Key> = state
-            .messages
-            .values()
+            .messages_in(&room, ..=upto_room)
             .filter(|m| {
                 covered(m)
                     && m.read_at.is_none()
@@ -334,10 +336,9 @@ impl Store {
             .map(|m| m.key.clone())
             .collect();
         let newest = state
-            .messages
-            .values()
-            .filter(|m| covered(m))
-            .max_by_key(|m| (m.accepted_at, m.seq))
+            .messages_in(&room, ..=upto_room)
+            .rev()
+            .find(|m| covered(m))
             .map(|m| (m.key.clone(), (m.accepted_at, m.seq)));
         let mut moved = Vec::new();
         if let Some((last, at)) = newest {

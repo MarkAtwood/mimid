@@ -51,6 +51,12 @@ pub struct State {
     /// (docs/design/identity-trust.md §5.1).
     pub clients: BTreeMap<Key, Client>,
     /// Messages by key.
+    ///
+    /// Stored through [`State::insert_message`] and taken out through
+    /// [`State::delete_message`], which keep the indexes; a message's
+    /// `accepted_at` changes through [`State::set_accepted_at`], for the
+    /// same reason. A caller that writes this map itself leaves the
+    /// indexes to [`State::reindex`].
     pub messages: BTreeMap<Key, Message>,
     /// Bans by key.
     pub bans: BTreeMap<Key, Ban>,
@@ -161,6 +167,10 @@ struct Indexes {
     /// (room key, reference octets of a reaction's message) to the key of
     /// the message it is kept on.
     reaction_of_ref: BTreeMap<(Key, MessageRef), Key>,
+    /// (room key, [`Message::accepted_at`], [`Message::seq`]) to message
+    /// key: one room's messages in hub order, which is the order history
+    /// is read in ([`State::messages_in`]; bead mimid-hehk.208).
+    message_at: BTreeMap<(Key, u64, u64), Key>,
 }
 
 impl State {
@@ -225,6 +235,10 @@ impl State {
                 .insert(person.user.clone(), key.clone());
         }
         for (key, message) in &self.messages {
+            indexes.message_at.insert(
+                (message.room.clone(), message.accepted_at, message.seq),
+                key.clone(),
+            );
             let references = reference_of(&message.sender_msg_id)
                 .into_iter()
                 .chain(message.aliases.iter().map(alias_ref));
@@ -275,6 +289,10 @@ impl State {
                 message.key.clone(),
             );
         }
+        self.indexes.message_at.insert(
+            (message.room.clone(), message.accepted_at, message.seq),
+            message.key.clone(),
+        );
         self.messages.insert(message.key.clone(), message);
     }
 
@@ -320,6 +338,64 @@ impl State {
         self.indexes
             .reaction_of_ref
             .get(&(room.to_owned(), *reference))
+    }
+
+    /// The messages of room `room`, or of the system Chat by its key,
+    /// whose hub order -- [`Message::accepted_at`], then
+    /// [`Message::seq`] -- falls in `range`, in that order.
+    ///
+    /// A read of the index, so it costs the messages it returns and the
+    /// ones it steps over, not every message the store holds: history is
+    /// read a page at a time and a store holds every room's messages
+    /// (bead mimid-hehk.208).
+    ///
+    /// # Panics
+    ///
+    /// If `range` starts after it ends, or is empty with both bounds
+    /// excluded, as [`BTreeMap::range`] does.
+    pub fn messages_in(
+        &self,
+        room: &str,
+        range: impl std::ops::RangeBounds<(u64, u64)>,
+    ) -> impl DoubleEndedIterator<Item = &Message> {
+        use std::ops::Bound;
+        let at = |(accepted_at, seq)| (room.to_owned(), accepted_at, seq);
+        let start = match range.start_bound() {
+            Bound::Included(&order) => Bound::Included(at(order)),
+            Bound::Excluded(&order) => Bound::Excluded(at(order)),
+            Bound::Unbounded => Bound::Included(at((0, 0))),
+        };
+        let end = match range.end_bound() {
+            Bound::Included(&order) => Bound::Included(at(order)),
+            Bound::Excluded(&order) => Bound::Excluded(at(order)),
+            Bound::Unbounded => Bound::Included(at((u64::MAX, u64::MAX))),
+        };
+        self.indexes
+            .message_at
+            .range((start, end))
+            .filter_map(|(_, key)| self.messages.get(key))
+    }
+
+    /// Sets message `key`'s hub acceptance time, moving it in the index
+    /// that orders history ([`State::messages_in`]); false if there is no
+    /// such message.
+    ///
+    /// The one way an acceptance time changes after the record is made: a
+    /// send this device left queued takes the hub's time when the hub's
+    /// copy of it comes back ([`crate::sync`]; bead mimid-7n7n.19).
+    pub fn set_accepted_at(&mut self, key: &str, accepted_at: u64) -> bool {
+        let Some(message) = self.messages.get_mut(key) else {
+            return false;
+        };
+        if message.accepted_at == accepted_at {
+            return true;
+        }
+        let was = (message.room.clone(), message.accepted_at, message.seq);
+        message.accepted_at = accepted_at;
+        let now = (message.room.clone(), accepted_at, message.seq);
+        self.indexes.message_at.remove(&was);
+        self.indexes.message_at.insert(now, key.to_owned());
+        true
     }
 
     /// Adds `alias`, the MIMI message ID of a later version, to message
@@ -370,6 +446,9 @@ impl State {
         self.queued_changes.retain(|q| q.message != key);
         self.tombstone_generation = self.tombstone_generation.saturating_add(1);
         let generation = self.tombstone_generation;
+        self.indexes
+            .message_at
+            .remove(&(message.room.clone(), message.accepted_at, message.seq));
         let references = reference_of(&message.sender_msg_id)
             .into_iter()
             .chain(message.aliases.iter().map(alias_ref));
@@ -948,6 +1027,92 @@ mod tests {
             delivery_receipts: BTreeMap::new(),
             ext: Ext::new(),
         }
+    }
+
+    /// A message of `room` at the hub order (`accepted_at`, `seq`),
+    /// under its own key as its body.
+    fn at(key: &str, room: &str, accepted_at: u64, seq: u64) -> Message {
+        let mut message = message(key, room, key);
+        message.accepted_at = accepted_at;
+        message.seq = seq;
+        // Reference octets of its own, as a message in the field has:
+        // the last character of a ULID is five bits of its random part,
+        // and `message` gives every message the same one.
+        let tail = key.chars().next_back().unwrap_or('0');
+        message.sender_msg_id = format!("01M7VA1QTK2Y4V6ER4Z3A3V6Q{tail}");
+        message
+    }
+
+    /// The keys the messages of `room` in `range` have, in hub order.
+    fn in_order(
+        state: &State,
+        room: &str,
+        range: impl std::ops::RangeBounds<(u64, u64)>,
+    ) -> String {
+        let keys: Vec<&str> = state
+            .messages_in(room, range)
+            .map(|m| m.key.as_str())
+            .collect();
+        keys.join(" ")
+    }
+
+    /// Every path that stores, moves or deletes a message keeps the index
+    /// that orders history, so the index is what rebuilding it from the
+    /// records makes (bead mimid-hehk.208). [`State::reindex`] is the
+    /// oracle: it reads the records and not the index.
+    #[test]
+    fn the_history_index_is_what_a_rebuild_would_make() {
+        let rebuilt = |state: &State| {
+            let mut copy = state.clone();
+            copy.reindex();
+            copy
+        };
+        let mut state = State::new(ALICE);
+        state.insert_message(at("M1", "R1", 3_000, 1));
+        state.insert_message(at("M2", "R1", 1_000, 7));
+        state.insert_message(at("M3", "R1", 1_000, 2));
+        state.insert_message(at("M4", "R2", 2_000, 1));
+        assert_eq!(state, rebuilt(&state), "after insert_message");
+        // Hub order is (accepted_at, seq), and one room's messages only.
+        assert_eq!(in_order(&state, "R1", ..), "M3 M2 M1");
+        assert_eq!(in_order(&state, "R2", ..), "M4");
+        assert_eq!(in_order(&state, "R3", ..), "");
+
+        // A send the hub accepts after it was queued moves in the order.
+        assert!(state.set_accepted_at("M1", 500));
+        assert_eq!(in_order(&state, "R1", ..), "M1 M3 M2");
+        assert!(state.set_accepted_at("M1", 500), "the same time again");
+        assert!(!state.set_accepted_at("M9", 1), "no such message");
+        assert_eq!(state, rebuilt(&state), "after set_accepted_at");
+
+        assert!(state.delete_message("M3").is_some());
+        assert_eq!(in_order(&state, "R1", ..), "M1 M2");
+        assert_eq!(state, rebuilt(&state), "after delete_message");
+    }
+
+    /// A range read holds its bounds, each end of it, and reads back as
+    /// the page before a point does (bead mimid-hehk.208).
+    #[test]
+    fn a_range_read_holds_both_of_its_bounds() {
+        let mut state = State::new(ALICE);
+        state.insert_message(at("M1", "R1", 1_000, 1));
+        state.insert_message(at("M2", "R1", 1_000, 2));
+        state.insert_message(at("M3", "R1", 2_000, 1));
+        assert_eq!(in_order(&state, "R1", ..(1_000, 2)), "M1");
+        assert_eq!(in_order(&state, "R1", ..=(1_000, 2)), "M1 M2");
+        assert_eq!(in_order(&state, "R1", (1_000, 2)..), "M2 M3");
+        assert_eq!(in_order(&state, "R1", (1_000, 2)..(2_000, 1)), "M2");
+        assert_eq!(
+            in_order(&state, "R1", ..(0, 0)),
+            "",
+            "an empty range at the start"
+        );
+        let back: Vec<&str> = state
+            .messages_in("R1", ..(2_000, 1))
+            .rev()
+            .map(|m| m.key.as_str())
+            .collect();
+        assert_eq!(back, ["M2", "M1"], "the page before a point, newest first");
     }
 
     /// Oracle: draft-atwood-jmap-chat-00 §Editing a Message: the old body
