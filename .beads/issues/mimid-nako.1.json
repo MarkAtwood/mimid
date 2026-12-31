@@ -1,0 +1,25 @@
+{
+  "id": "mimid-nako.1",
+  "title": "peer posture: no captured unfranked message from another implementation as a fixture",
+  "description": "Split out of mimid-nako, whose other open item (the agent's end-to-end\nlearn, pin and downgrade through Agent::receive) is done.\n\ndocs/design/peer-posture.md section 8 asks for \"the unfranked message\nis a real one from the other implementation, captured with its\nPROVENANCE, beside mimid's own\". The repository holds none. The haven\nfixtures' PrivateMessage is hand-encoded by gen/main.rs, not a\nclient's, so it is mimid's own reading of the wire and not an\nindependent oracle, which is exactly what AGENTS.md's fixture rule\nsays a step-2 expected value must not be.\n\nThis cannot be made offline: it needs bytes from a peer that sends an\nunfranked message into a franked room. Capture it at an interop day,\nor from a deployed Haven, and commit it with a PROVENANCE file (source,\ncommit, SHA-256) as the rule requires.\n\nUntil then the posture's wire handling is tested against mimid's own\nencoder only. The agent test\ncrates/mimid-agent/tests/peer_posture_agent.rs drives the decision and\nthe log, which is the part that does not depend on whose encoder made\nthe message.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-31T05:38:36.435764682Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-31T05:38:36.435764682Z",
+  "labels": [
+    "interop"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-nako.1",
+      "depends_on_id": "mimid-nako",
+      "type": "parent-child",
+      "created_at": "2026-12-31T05:38:36.623504258Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}
