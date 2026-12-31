@@ -572,6 +572,32 @@ pub mod codec {
 /// put to all 21 MLS working-group vectors
 /// (`crates/mimi-mls/tests/wire_emls.rs`).
 ///
+/// # Where that guarantee holds, exactly
+///
+/// It is the `read` module's, not every entry point's, and the
+/// distinction is load-bearing rather than pedantic (the emls agent,
+/// 2026-12-31). `check_canonical` lives only in
+/// `emls-codec/src/read.rs`; `decode_exact` decodes and requires full
+/// consumption and never re-encodes, so it accepts a non-canonical
+/// encoding and returns a value that re-encodes to different bytes.
+///
+/// So a re-encoding is the received bytes only where the value came
+/// from the `read` path. [`codec::canonical`] uses
+/// `decode_from_read` and is on the right side of that line. This
+/// module's own `decode_exact` calls are not, and each is sound for
+/// its own reason rather than by this guarantee: `credential_parts`
+/// parses a length prefix off an encoding emls has just produced, and
+/// `external_senders_of`'s bytes are read for a credential type code
+/// and never signed.
+///
+/// What this module cannot see is which entry point emls used to build
+/// the `LeafNode` it is handed, and so whether
+/// `credential.to_bytes()` reproduces what arrived. That is the one
+/// place where mimid depends on emls's internal decode path, it is not
+/// checkable from here, and it is written down rather than assumed.
+/// mimid does not ship this backend yet; it must be settled before it
+/// does.
+///
 /// Two consequences mimid depends on, both tested below: a credential
 /// emls decoded re-encodes to the bytes it was decoded from, and a
 /// credential it would decode differently from OpenMLS is one it
@@ -832,10 +858,16 @@ pub mod view {
     /// or none where there is no such extension or it does not decode.
     ///
     /// Re-encoded because [`ContextView::external_senders`] is defined
-    /// that way: a library keeps an `ExternalSender`'s credential and
-    /// signature key private, so the encoding is the whole of what a
-    /// backend can hand over, and the OpenMLS implementation re-encodes
-    /// too.
+    /// that way, which is OpenMLS's restriction and not emls's: emls's
+    /// `ExternalSender` has a public `signature_key` and `credential`
+    /// and could be taken apart here. One trait serves both backends
+    /// and OpenMLS cannot offer the parts, so this re-encodes to match.
+    ///
+    /// Sound despite `decode_exact` not checking canonicality (see the
+    /// module's note on where losslessness holds), because these bytes
+    /// are never signed or hashed: their one production reader takes a
+    /// credential type code out of them, and a canonical re-encoding
+    /// carries the same type code as the bytes it came from.
     fn external_senders_of(extensions: &Extensions) -> Vec<Vec<u8>> {
         extensions
             .get(ExtensionType::EXTERNAL_SENDERS)

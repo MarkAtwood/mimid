@@ -400,13 +400,29 @@ pub trait ContextView: AppData {
     /// each TLS-encoded as an `ExternalSender`; empty when the context
     /// carries no such extension.
     ///
-    /// Encoded rather than taken apart because MLS libraries keep an
-    /// `ExternalSender`'s credential and signature key private — OpenMLS
-    /// does — so the bytes are the whole of what a backend can hand
-    /// over, and mimid reads the credential type out of them
+    /// Encoded rather than taken apart because OpenMLS keeps an
+    /// `ExternalSender`'s credential and signature key private, so for
+    /// the backend mimid ships the bytes are the whole of what can be
+    /// handed over, and mimid reads the credential type out of them
     /// (`didwebvh::external_sender_credential_type`). An entry the
     /// library cannot encode is left out, which is what an entry mimid
     /// cannot parse already came to.
+    ///
+    /// Not every library: emls's `ExternalSender` has a public
+    /// `signature_key` and `credential` (the emls agent, 2026-12-31;
+    /// `emls/src/messages/extension.rs:147`). This doc said that MLS
+    /// libraries in general keep them private, and that was OpenMLS's
+    /// restriction carried across untested. The encoded shape is kept
+    /// anyway, because one trait serves both backends and the OpenMLS
+    /// one cannot offer the parts — but it is now a choice, not a
+    /// limit. Bead mimid-xhtb.3.4.1's successor may take the parts
+    /// once OpenMLS is gone.
+    ///
+    /// These bytes are never signed or hashed. Their one production
+    /// reader takes a credential type code out of them, so a backend
+    /// that re-encodes rather than retaining what it received is sound
+    /// here, which is not true of
+    /// [`CredentialView::credential_content`].
     fn external_senders(&self) -> Vec<Vec<u8>>;
 
     /// The body of the GroupContext extension `extension_type`, as

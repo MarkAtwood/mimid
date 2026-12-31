@@ -1,0 +1,24 @@
+{
+  "id": "mimid-xhtb.3.3.1",
+  "title": "wire_emls: the oracle checks refusals in both libraries, not emls alone",
+  "description": "Done 2026-12-31, filed for the record because it changes what the\nmimid-xhtb differential evidence is worth.\n\nWHAT WAS ONE-SIDED\n\ntests/wire_emls.rs put the 21 WG vectors to both libraries through\nboth_libraries_accept, so agreement on what to ACCEPT was checked.\nEvery malformed input went to emls alone: a trailing byte, every\ntruncation, and two cross-type pairs. So an input emls refused and\nOpenMLS accepted was invisible by construction, and that is the\ndirection that matters most today, because mimid ships the OpenMLS\nbackend. Bytes OpenMLS takes and emls rejects are bytes mimid acts on\nand a second implementation says are not a message.\n\nWHAT IS THERE NOW\n\nboth_libraries_refuse\u003cW\u003e, the counterpart of both_libraries_accept.\nIt reports the four outcomes separately rather than asserting one\nbool, because they are four different findings: agreement; OpenMLS\naccepting what emls refused; emls accepting what OpenMLS refused; and\nboth accepting, which is the test's own premise being wrong and is\nworth saying differently from a pass.\n\nThe three refusal tests now use it, renamed to say so. The cross-type\ntest went from two ordered pairs to all six among KeyPackage,\nWelcome and GroupInfo: the outer length prefixes agree by\nconstruction, so what differs between libraries is how far down each\nlooks before deciding, which is where the two are likeliest to part.\n\nA fifth test, the_refusal_check_fails_on_bytes_both_libraries_accept,\nis #[should_panic] over a valid vector. Without it a helper that\nsilently passed everything would make every test using it pass, and\nthree of its four arms are panics the fixtures are never expected to\nreach.\n\nRESULT\n\n477 mimi-mls tests pass. No disagreement between the libraries, which\nis a null result and is reported as one.\n\nWHY IT IS WORTH MORE THAN SYMMETRY\n\nFrom the emls agent, and it is the better argument: this is\nspecifically a check on emls being TOO PERMISSIVE, and emls just\nbecame more permissive. emls commit e04ca35 removed a decode-time\nrefusal (an unregistered credential type now decodes as opaque\u003cV\u003e\nrather than being refused). An input emls accepts that OpenMLS\nrefuses is exactly the class of regression that change could\nintroduce. The null result above is therefore a clean baseline taken\nBEFORE that change is in mimid's build: mimid pins emls =0.4.0 and\ne04ca35 is unreleased. Re-run this file when the pin moves.\n",
+  "status": "closed",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-31T17:30:50.853279729Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-31T17:30:51.23463722Z",
+  "closed_at": "2026-12-31T17:30:51.23463722Z",
+  "close_reason": "Closed",
+  "dependencies": [
+    {
+      "issue_id": "mimid-xhtb.3.3.1",
+      "depends_on_id": "mimid-xhtb.3.3",
+      "type": "parent-child",
+      "created_at": "2026-12-31T17:30:51.012847829Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}
