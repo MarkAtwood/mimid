@@ -9,9 +9,7 @@
 //! `tracing` is the instrumentation API everywhere in mimid. This crate
 //! holds no call sites of its own: it decides what becomes of the events
 //! the rest of the workspace emits, which is why it is a crate rather
-//! than a module of each binary (bead mimid-c90r). Before it, the JSON
-//! formatter and the exporters lived in mimid-server, and the agent named
-//! its events for a reader that could not show a name.
+//! than a module of each binary (bead mimid-c90r).
 //!
 //! The pieces are independent. A binary installs a subscriber from
 //! [`logging`], adds [`Telemetry::layers`] to it when the operator

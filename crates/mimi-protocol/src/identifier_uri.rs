@@ -9,9 +9,9 @@ use crate::Error;
 
 /// A URI identifying a provider, user, client or room (protocol-07 §5.2).
 ///
-/// Wire form: `struct { opaque uri<V>; } IdentifierUri;`. protocol-07 uses
-/// it everywhere protocol-06 wrote `IdentifierURI` or `RoomId` (decision
-/// mimid-1wgh.5.19).
+/// Wire form: `struct { opaque uri<V>; } IdentifierUri;`. It is what
+/// names a provider, user, client or room everywhere in protocol-07, a
+/// room id included (decision mimid-1wgh.5.19).
 ///
 /// The value is either empty or matches the RFC 3986 §3 `URI` production:
 /// a scheme is required, a fragment is allowed, and relative references are

@@ -90,15 +90,12 @@ pub struct TelemetryConfig {
     pub metrics: bool,
     /// The filter the exported spans follow, as `RUST_LOG` directives
     /// (`"debug"`, or `"info,mimid_server=debug"`). Unset means the text
-    /// log's own filter, which is what every deployment had before this
-    /// setting existed.
+    /// log's own filter.
     ///
-    /// It exists because the two uses of a span's level came apart once
-    /// spans could go to a collector instead of to standard output:
-    /// `http_request` is at DEBUG to keep the terminal log quiet, and an
-    /// operator who configures a collector wants it anyway
-    /// (decision mimid-1wgh.46.20.1.2). This asks for the spans without
-    /// the log lines.
+    /// Set it to export spans the log does not print: `http_request` is
+    /// at DEBUG to keep the terminal log quiet, and an operator who
+    /// configured a collector wants it there anyway (decision
+    /// mimid-1wgh.46.20.1.2).
     ///
     /// The WebSocket layer's targets are capped at DEBUG whatever this
     /// says, as the text log's are: its TRACE frames carry the live

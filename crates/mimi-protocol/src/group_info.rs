@@ -367,8 +367,7 @@ pub fn decrypt_group_info(
 ///
 /// A TBS exists only on success (decision mimid-1wgh.5.26), so `status`
 /// is not a field: it is always encoded as `success(1)`. `protocol` is the
-/// field the `select (protocol)` refers to; protocol-06 named it `version`
-/// (decision mimid-1wgh.5.23).
+/// field the `select (protocol)` refers to (decision mimid-1wgh.5.23).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GroupInfoResponseTbs {
     /// `Protocol protocol`.

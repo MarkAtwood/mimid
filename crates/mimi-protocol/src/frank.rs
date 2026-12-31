@@ -23,8 +23,8 @@ const INTEGRITY_TBS_LABEL: &str = "FrankingIntegrityTBS";
 ///
 /// The `data` of the GroupContext component
 /// [`FRANKING_AGENT`](crate::component_id::FRANKING_AGENT) (0x0021), which
-/// §10.2 registers as `franking_agent` (protocol-06 §10.2 named it
-/// `franking_signature_key`; decision mimid-1wgh.4.18). It mirrors RFC 9420
+/// §10.2 registers as `franking_agent` (decision mimid-1wgh.4.18). It
+/// mirrors RFC 9420
 /// §12.1.8.1 `ExternalSender`. Also the `update` of an `AppDataUpdate`
 /// proposal, as [`FrankingAgentUpdate`].
 ///

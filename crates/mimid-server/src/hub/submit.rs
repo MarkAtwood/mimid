@@ -21,9 +21,8 @@
 //!    computes `server_frank` and signs the `FrankingIntegrityTBS`
 //!    (§5.4.1.2). One with a malformed item is refused. One with none is
 //!    accepted unfranked or refused by the sending peer's franking posture
-//!    ([`crate::peer_posture`]; decision mimid-1wgh.371, which made
-//!    `learn` the default in place of decision mimid-1wgh.6.3's refusal),
-//!    and observed either way. A decodable item in any room pins the
+//!    ([`crate::peer_posture`], whose default is `learn`; decision
+//!    mimid-1wgh.371), and observed either way. A decodable item in any room pins the
 //!    peer. In a room without franking the message is accepted unfranked
 //!    (decision mimid-1wgh.52).
 //! 7. In one transaction the message is logged and a FanoutMessage is

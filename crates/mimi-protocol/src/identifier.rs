@@ -50,9 +50,9 @@ pub enum SearchIdentifierType {
 /// The `searchType` of a [`QueryElement`] and its `select (searchType)`
 /// arm (protocol-07 §5.8).
 ///
-/// protocol-07 writes `select(searchType)`, which is how protocol-06's
-/// `select(type)` was read (decision mimid-1wgh.5.31). Only `oidcStdClaim` and
-/// `vcardField` have an arm; the other types carry nothing more.
+/// The arm is chosen by `searchType` (decision mimid-1wgh.5.31). Only
+/// `oidcStdClaim` and `vcardField` have one; the other types carry
+/// nothing more.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum QuerySearch {
     /// `handle(1)`.

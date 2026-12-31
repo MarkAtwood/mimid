@@ -21,14 +21,6 @@
 //! number with its message; each [`CatchUpEntry`] carries its own
 //! (decision mimid-1wgh.37.104.6).
 //!
-//! That decision turned on two things. The answer is a new structure, so
-//! keeping the sequence out of it protects nothing: decision
-//! mimid-1wgh.104's reasons were about not changing `FanoutMessage` or
-//! the `/notify` body, which other implementations already parse. And a
-//! list header paralleling the body would pair positionally with nothing
-//! to detect a misalignment, because a response carries no signature:
-//! mimid signs requests only.
-//!
 //! # Limitations
 //!
 //! - [`MAX_CATCH_UP_ENTRIES`] caps what one answer decodes, and mimid's

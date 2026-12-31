@@ -260,8 +260,8 @@ pub mod component_id {
     /// [`FrankAad`](crate::FrankAad).
     pub const FRANK_AAD: u16 = 0x0020;
     /// `franking_agent` (§10.2), the GroupContext component of §5.4.1,
-    /// carrying [`FrankingAgentData`](crate::FrankingAgentData). protocol-06
-    /// §10.2 named it `franking_signature_key` (decision mimid-1wgh.4.18).
+    /// carrying [`FrankingAgentData`](crate::FrankingAgentData) (decision
+    /// mimid-1wgh.4.18).
     pub const FRANKING_AGENT: u16 = 0x0021;
     /// `participant_list` (§10.3), a GroupContext component carrying
     /// [`ParticipantListData`](crate::ParticipantListData).

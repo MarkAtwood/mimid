@@ -433,8 +433,7 @@ fn check_uri(uri: &str) -> Result<(), Error> {
 /// quoted-string quotation marks and quoted-pair backslashes removed, as
 /// ext-11 §6.2.2 requires. Its characters are HTAB and printable ASCII
 /// (`%x09 / %x20-7E`), possibly empty, so NUL, CR, LF and other control
-/// characters are rejected. -11 says so in §6.2.2; under -10 this crate
-/// read the same rule from RFC 5322 §3.2.4 (decision mimid-1wgh.3.33).
+/// characters are rejected (§6.2.2; decision mimid-1wgh.3.33).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, TlsSize, TlsSerialize)]
 pub struct Parameter {
     parameter_name: String,

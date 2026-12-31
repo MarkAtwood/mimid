@@ -62,9 +62,9 @@ impl Role {
     ///
     /// §8.1.3 also asks for `role_name` "banned". mimid does not: a role name
     /// is display text and may be localized, and tying meaning to an English
-    /// word puts that word in every user's interface (decision in bead
-    /// mimid-1wgh.48, superseding mimid-1wgh.3.42; raised with the WG on
-    /// mimi-room-policy #33). §6.6 already treats index 1 as banned.
+    /// word puts that word in every user's interface (decision
+    /// mimid-1wgh.48; raised with the WG on mimi-room-policy #33). §6.6
+    /// already treats index 1 as banned.
     pub fn is_banned_role(&self) -> bool {
         self.role_index == BANNED_ROLE_INDEX
     }
@@ -176,7 +176,7 @@ impl RoleData {
     ///   meaning, and index 1 is the banned role, which "does not have to
     ///   exist in a room" (§8.1.3), so neither need be defined: a ban still
     ///   needs role 1 defined when it is authorized (decision
-    ///   mimid-1wgh.3.40, amended 2026-11-15 to match Haven);
+    ///   mimid-1wgh.3.40);
     /// - only role 0 holds `canOpenJoin` (§8.1.1);
     /// - if `fixed_membership`, no role other than role 0 and the "banned"
     ///   role ([`Role::is_banned_role`]) holds `canAddParticipant` (§5).
