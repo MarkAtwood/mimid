@@ -633,7 +633,7 @@ impl PushControl {
 pub async fn server(dir: &Path, users: &[&'static str]) -> Server {
     logs();
     let listener = bind().await;
-    provider(listener, "a.example", dir, users, BTreeMap::new()).await
+    provider(listener, "a.example", dir, users, BTreeMap::new(), &[]).await
 }
 
 /// Starts two providers, a.example with accounts for `a_users` and
@@ -646,6 +646,24 @@ pub async fn two_providers(
     a_users: &[&'static str],
     b_users: &[&'static str],
 ) -> (Server, Server) {
+    two_providers_with(dir, a_users, b_users, &[]).await
+}
+
+/// [`two_providers`], with a.example's hub taking an unfranked message
+/// in a franked room from each domain in `a_allows_unfranked`, pinned or
+/// not (`[franking.peers."<domain>"] mode = "allow"`;
+/// docs/design/peer-posture.md §4).
+///
+/// A test needs this to put an unfranked message in a franked room at
+/// all: under the default `learn`, a.example's hub pins b.example the
+/// first time it franks and refuses every unfranked message after that,
+/// so the receiving agent would never see one (bead mimid-nako §8).
+pub async fn two_providers_with(
+    dir: &Path,
+    a_users: &[&'static str],
+    b_users: &[&'static str],
+    a_allows_unfranked: &[&str],
+) -> (Server, Server) {
     let (a_listener, b_listener) = (bind().await, bind().await);
     let peer = |domain: &str, listener: &tokio::net::TcpListener| {
         BTreeMap::from([(
@@ -657,8 +675,16 @@ pub async fn two_providers(
         peer("b.example", &b_listener),
         peer("a.example", &a_listener),
     );
-    let a = provider(a_listener, "a.example", dir, a_users, a_peers).await;
-    let b = provider(b_listener, "b.example", dir, b_users, b_peers).await;
+    let a = provider(
+        a_listener,
+        "a.example",
+        dir,
+        a_users,
+        a_peers,
+        a_allows_unfranked,
+    )
+    .await;
+    let b = provider(b_listener, "b.example", dir, b_users, b_peers, &[]).await;
     (a, b)
 }
 
@@ -677,6 +703,7 @@ async fn provider(
     dir: &Path,
     users: &[&'static str],
     peer_map: BTreeMap<Domain, BaseUrl>,
+    allows_unfranked: &[&str],
 ) -> Server {
     let domain = Domain::try_from(domain.to_owned()).unwrap();
     let base_text = format!("http://{}", listener.local_addr().unwrap());
@@ -710,10 +737,32 @@ async fn provider(
         peers: peer_map.keys().cloned().collect(),
     })
     .spawn();
+    let mut franking = mimid_server::peer_posture::FrankingConfig::default();
+    for peer in allows_unfranked {
+        franking.peers.insert(
+            Domain::try_from((*peer).to_owned()).unwrap(),
+            mimid_server::peer_posture::PeerFranking {
+                mode: mimid_server::peer_posture::FrankingMode::Allow,
+            },
+        );
+    }
+    let posture = Arc::new(
+        mimid_server::peer_posture::PeerPosture::open(
+            store.clone(),
+            domain.clone(),
+            Arc::clone(&clock),
+            &franking,
+            &[],
+            std::collections::BTreeSet::new(),
+        )
+        .await
+        .unwrap(),
+    );
     let hub = Arc::new(
         Hub::open(store.clone(), domain.clone(), Arc::clone(&clock))
             .await
             .unwrap()
+            .with_posture(posture)
             .with_fanout(fanout)
             .with_peers(peers())
             .with_base_url(base.clone())

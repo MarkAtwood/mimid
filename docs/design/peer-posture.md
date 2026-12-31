@@ -326,6 +326,21 @@ mimid-1wgh.6.3, not an edit of it.
   row, one `new` line, and a line per window.
 - Fixtures: the unfranked message is a real one from the other
   implementation, captured with its PROVENANCE, beside mimid's own.
+  **Still open 2026-12-30**: the repository holds none. The haven
+  fixtures' `PrivateMessage` is hand-encoded by `gen/main.rs`, not a
+  client's, so this one has to come from a peer.
+
+The agent's half of the first bullet, learn then pin then downgrade
+through `Agent::receive` across two providers, is
+`crates/mimid-agent/tests/peer_posture_agent.rs` (2026-12-30, bead
+mimid-nako). An unfranked message in a franked room needs two things
+arranged before it exists at all, and both are this note's own rules
+rather than scaffolding: the receiving hub's mode for the sender's
+domain is `allow` (§4), so the hub passes the message on instead of
+refusing it itself and the agent's posture is the thing under test;
+and the sending agent leaves the `frank_aad` item out, which only the
+test-only `FailPoint::NoFrankAad` makes it do, because nothing mimid
+ships sends one.
 
 ## 9. What this leaves out
 

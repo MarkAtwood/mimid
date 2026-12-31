@@ -1798,6 +1798,16 @@ pub enum FailPoint {
     /// `save_now` calls since [`Agent::fail_next`] (0: the next one): as
     /// a database that cannot be written (bead mimid-hehk.190).
     Save(usize),
+    /// The next message sent in a franked room leaves its `frank_aad`
+    /// Safe AAD item out, as [`FailPoint::RoleCheck`] leaves out a
+    /// check: not a failure here, but a peer whose agent does not frank,
+    /// so that a hub configured to take it and the receiving agent's
+    /// franking posture are seen (docs/design/peer-posture.md §4, §8).
+    ///
+    /// Nothing else in the repository sends an unfranked message into a
+    /// franked room, which is why the posture's learn, pin and downgrade
+    /// path had no end-to-end test (bead mimid-nako).
+    NoFrankAad,
 }
 
 /// Test only: what [`Agent::after_each_delivery`] calls.
@@ -10110,6 +10120,29 @@ impl Agent {
         self.acknowledge_pass = 0;
     }
 
+    /// Whether this send leaves the `frank_aad` item out
+    /// ([`FailPoint::NoFrankAad`]). Always false without the
+    /// `fail-points` feature.
+    fn no_frank_aad(&self) -> bool {
+        #[cfg(feature = "fail-points")]
+        {
+            self.fail_point == Some(FailPoint::NoFrankAad)
+        }
+        #[cfg(not(feature = "fail-points"))]
+        {
+            false
+        }
+    }
+
+    /// Clears [`FailPoint::NoFrankAad`], a send having used it, so that
+    /// it stands for one message as the other fail points do.
+    fn used_no_frank_aad(&mut self) {
+        #[cfg(feature = "fail-points")]
+        if self.fail_point == Some(FailPoint::NoFrankAad) {
+            self.fail_point = None;
+        }
+    }
+
     /// Test only: lets `successful` acknowledgements with journal entries
     /// pass, then makes the next one fail at [`FailPoint::Acknowledge`]
     /// (feature `fail-points`), for a test that fails the acknowledgement
@@ -10770,6 +10803,7 @@ impl Agent {
         padding: usize,
         silent: bool,
     ) -> Result<(MLSMessage, i64), AgentError> {
+        let no_frank_aad = self.no_frank_aad();
         let member = self
             .members
             .get_mut(room)
@@ -10777,10 +10811,15 @@ impl Agent {
         member
             .set_padding(&self.identity, padding)
             .map_err(|e| AgentError::mls("setting the padding", e))?;
-        let safe_aad = frank_aad_items(member, salt, bytes);
+        let safe_aad = if no_frank_aad {
+            Vec::new()
+        } else {
+            frank_aad_items(member, salt, bytes)
+        };
         let ciphertext = member
             .send(&self.identity, bytes, &safe_aad)
             .map_err(|e| AgentError::mls("encrypting", e))?;
+        self.used_no_frank_aad();
         let message = MLSMessage::tls_deserialize_exact(&ciphertext[..])
             .map_err(|e| AgentError::encoding("own message", e))?;
         self.provider.remember_sent(&message);
@@ -10817,6 +10856,7 @@ impl Agent {
         let decoded = MimiContent::decode(content)
             .map_err(|e| AgentError::encoding("decoding a queued message", e))?;
         let padding = self.message_padding(&entry.room);
+        let no_frank_aad = self.no_frank_aad();
         let member = self
             .members
             .get_mut(&entry.room)
@@ -10824,10 +10864,15 @@ impl Agent {
         member
             .set_padding(&self.identity, padding)
             .map_err(|e| AgentError::mls("setting the padding", e))?;
-        let safe_aad = frank_aad_items(member, &decoded.salt, content);
+        let safe_aad = if no_frank_aad {
+            Vec::new()
+        } else {
+            frank_aad_items(member, &decoded.salt, content)
+        };
         let ciphertext = member
             .send(&self.identity, content, &safe_aad)
             .map_err(|e| AgentError::mls("encrypting", e))?;
+        self.used_no_frank_aad();
         let message = MLSMessage::tls_deserialize_exact(&ciphertext[..])
             .map_err(|e| AgentError::encoding("own message", e))?;
         self.provider.remember_sent(&message);
