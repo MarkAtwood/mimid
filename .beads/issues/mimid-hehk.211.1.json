@@ -10,7 +10,8 @@
   "created_by": "claude-code/6ef004e3",
   "updated_at": "2026-12-31T04:03:35.410083631Z",
   "labels": [
-    "human"
+    "human",
+    "logging"
   ],
   "dependencies": [
     {
