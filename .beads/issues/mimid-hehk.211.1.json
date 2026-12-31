@@ -1,0 +1,25 @@
+{
+  "id": "mimid-hehk.211.1",
+  "title": "log field front_end holds three different things",
+  "description": "Split out of mimid-hehk.211, whose other items are done. Decision\nmimid-1wgh.398 settled peer, remote, room_id and the wait keys; it did\nnot reach this one.\n\nWHAT IS WRONG\n\nfront_end holds three concepts at once:\n\n- the front end: \"irc\", \"jmap\", \"operator\";\n- the transport it came in over: \"jmap-websocket\", \"jmap-eventsource\",\n  and peer.transport() on the front-end socket;\n- a front end's own configured instance name (%self.front_end,\n  %ctx.front_end, %shared.config.front_end).\n\nSo an operator filtering front_end=\"jmap\" misses the WebSocket and\nEventSource sessions of the same front end, and matches nothing at all\nwhere the value is an instance name.\n\nWHAT TO DECIDE\n\nThe obvious split is three keys: front_end for which front end,\ntransport for how it connected, and instance for a configured name,\nwhich mimid-irc already logs as instance. That needs deciding rather\nthan assuming, because unlike mimid-hehk.211's renames this one changes\nthe VALUES as well as the keys: \"jmap-websocket\" would become\nfront_end=\"jmap\", transport=\"websocket\". Tests assert on the present\nvalues.\n\nCounted 2026-12-30 by parsing macro and #[instrument] bodies: about 20\nsites across mimid-agent, mimid-agent-irc, mimid-agent-jmap and\nmimid-irc.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-31T04:03:35.410083631Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-31T04:03:35.410083631Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.211.1",
+      "depends_on_id": "mimid-hehk.211",
+      "type": "parent-child",
+      "created_at": "2026-12-31T04:03:35.661897405Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}

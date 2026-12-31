@@ -1,0 +1,12 @@
+{
+  "id": "mimid-hehk.211.2",
+  "title": "event names and levels that disagree about the same thing",
+  "description": "Split out of mimid-hehk.211, whose field renames are done. These are\nevent NAMES and levels, which mimid-telemetry's policy owns and which\noperators alert on, so each is a decision rather than a rename.\n\nConfirmed 2026-12-30:\n\n1. A session closed because its credential was revoked is\n   agent_session_revoked on IRC (mimid-agent-irc/src/conn.rs:1151) and\n   on both JMAP paths (mimid-agent/src/http.rs:2532, :2729), but\n   frontend_socket_credential_revoked on the front-end socket\n   (mimid-agent/src/frontend_socket/connection.rs:971). One query\n   should find all four.\n\n2. The same failure to push is agent_jmap_push_unreachable at WARN\n   (mimid-agent-jmap/src/push_deliver.rs:527) and agent_irc_push_failed\n   at INFO (mimid-agent-irc/src/webpush.rs:160, :178, :185), and the\n   second name covers five causes. Two front ends reporting one thing\n   at two levels under two names means an operator alerting on WARN\n   sees half of it.\n\n3. agent_credentials_unreadable is logged at both WARN and ERROR:\n   mimid-agent/src/app_password.rs:179 and daemon.rs:1756, :1995;\n   mimid-agent-store/src/credentials.rs:1801, :1812, :2052. Decide\n   whether the conditions really differ in severity (the logging skill\n   allows one name at two levels only if they do) or whether one is\n   wrong.\n\nCOST\n\nRenaming an event name is not free the way renaming a field was: the\nrate-limited ones are Refusal variants in mimid-telemetry\n(refusals.rs:341, :342), so a rename moves a variant and its string,\nand the events are what an operator's alerts match on. Nothing is\ndeployed yet, which is the cheapest this will ever be.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-31T04:03:35.483275244Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2026-12-31T04:03:35.483275244Z"
+}
