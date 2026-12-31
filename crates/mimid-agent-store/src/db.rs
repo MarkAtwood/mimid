@@ -394,6 +394,55 @@ struct Row {
 /// Every row of a state, by table and key.
 type Rows = BTreeMap<&'static str, BTreeMap<String, Row>>;
 
+/// A SHA-256 of every row of a state, by table and key: what the
+/// database keeps of what it last read or wrote, to tell at the next
+/// save which rows changed.
+///
+/// A digest, not the row, because the row holds the record's whole
+/// JSON and a user's history is unbounded (bead mimid-hehk.260). A
+/// collision would skip a write; SHA-256 puts that out of reach.
+type Saved = BTreeMap<&'static str, BTreeMap<String, [u8; 32]>>;
+
+/// [`Row`]'s SHA-256, over a form no two different rows share: each
+/// value is tagged by its type and prefixed by its length, so no run of
+/// bytes can be read as a different split of values.
+fn digest(row: &Row) -> [u8; 32] {
+    use rusqlite::types::Value;
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update((row.columns.len() as u64).to_le_bytes());
+    for value in &row.columns {
+        let (tag, bytes): (u8, &[u8]) = match value {
+            Value::Null => (0, &[]),
+            Value::Integer(i) => (1, &i.to_le_bytes()[..]),
+            Value::Real(f) => (2, &f.to_le_bytes()[..]),
+            Value::Text(t) => (3, t.as_bytes()),
+            Value::Blob(b) => (4, b),
+        };
+        // `bytes` of an Integer or a Real borrows the array the match
+        // arm made, so each arm hashes before the next one runs.
+        hasher.update([tag]);
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    hasher.update((row.record.len() as u64).to_le_bytes());
+    hasher.update(row.record.as_bytes());
+    hasher.finalize().into()
+}
+
+/// [`digest`] of every row.
+fn digests(rows: &Rows) -> Saved {
+    rows.iter()
+        .map(|(table, table_rows)| {
+            let digested = table_rows
+                .iter()
+                .map(|(key, row)| (key.clone(), digest(row)))
+                .collect();
+            (*table, digested)
+        })
+        .collect()
+}
+
 fn malformed(why: impl Into<String>) -> FileError {
     FileError::Malformed(why.into())
 }
@@ -594,7 +643,7 @@ pub struct Database {
     /// had without one (docs/design/multi-user-agent.md §3).
     user: UserId,
     /// The rows as last read or written.
-    saved: Rows,
+    saved: Saved,
     /// The catalogue as last read or written.
     saved_catalogue: Catalogue,
     /// The blobs the user names, for the next save to write
@@ -757,7 +806,7 @@ impl Database {
             connection,
             gate,
             user,
-            saved: Rows::new(),
+            saved: Saved::new(),
             saved_catalogue: Catalogue::default(),
             blob_refs: BTreeSet::new(),
             saved_blob_refs: BTreeSet::new(),
@@ -903,7 +952,7 @@ impl Database {
         state.reindex();
         // What is saved is what this state writes, so a record written
         // in another form is written again at the next save.
-        self.saved = rows;
+        self.saved = digests(&rows);
         self.saved_catalogue = state.catalogue.clone();
         self.saved_blob_refs = self.read_blob_refs()?;
         self.blob_refs = self.saved_blob_refs.clone();
@@ -926,7 +975,7 @@ impl Database {
     /// ([`Database::set_blob_refs`]) are what was last read or written,
     /// so that a save of them would write no row. Reads no file.
     pub(crate) fn is_saved(&self, prepared: &Prepared) -> bool {
-        self.saved == prepared.rows
+        self.saved == digests(&prepared.rows)
             && self.saved_catalogue == prepared.catalogue
             && self.saved_blob_refs == self.blob_refs
     }
@@ -950,7 +999,9 @@ impl Database {
         also: impl FnOnce(&Transaction<'_>, &Path) -> Result<(), FileError>,
     ) -> Result<usize, FileError> {
         let Prepared { rows, catalogue } = prepared;
+        let now_digests = digests(&rows);
         let empty = BTreeMap::new();
+        let empty_digests = BTreeMap::new();
         let path = self.path.clone();
         let database = |source| FileError::Database {
             path: path.clone(),
@@ -960,7 +1011,8 @@ impl Database {
         let mut written = 0;
         for (table, columns) in TABLES {
             let now = rows.get(table).unwrap_or(&empty);
-            let before = self.saved.get(table).unwrap_or(&empty);
+            let now_digested = now_digests.get(table).unwrap_or(&empty_digests);
+            let before = self.saved.get(table).unwrap_or(&empty_digests);
             let mut insert = format!("INSERT OR REPLACE INTO {table} (user_id, key, record");
             for c in columns {
                 insert.push_str(", ");
@@ -972,7 +1024,7 @@ impl Database {
             }
             insert.push(')');
             for (key, row) in now {
-                if before.get(key) == Some(row) {
+                if before.get(key) == now_digested.get(key) {
                     continue;
                 }
                 let mut values: Vec<rusqlite::types::Value> = vec![
@@ -1012,7 +1064,7 @@ impl Database {
         )?;
         also(&tx, &self.path)?;
         tx.commit().map_err(database)?;
-        self.saved = rows;
+        self.saved = now_digests;
         self.saved_catalogue = catalogue;
         if self.saved_blob_refs != self.blob_refs {
             self.saved_blob_refs = self.blob_refs.clone();
@@ -1811,6 +1863,47 @@ mod tests {
     /// to write again. Moved from tests/self_state_merge.rs when the
     /// transaction stopped being handed outside the crate (bead
     /// mimid-vc8m.4).
+    /// Oracle: hand-written rows, each differing from the first in one
+    /// place. [`digest`] stands in for the row at a save
+    /// ([`Database::save_with`]), so every difference that would make
+    /// the row written again has to reach the hash, and no two
+    /// different rows may share one (bead mimid-hehk.260).
+    #[test]
+    fn a_rows_digest_changes_with_every_part_of_the_row() {
+        use rusqlite::types::Value;
+        let row = |columns: Vec<Value>, record: &str| Row {
+            columns,
+            record: record.to_owned(),
+        };
+        let base = row(vec![Value::Integer(1), Value::Text("ab".into())], "{}");
+        let others = [
+            // The record alone.
+            row(vec![Value::Integer(1), Value::Text("ab".into())], "{ }"),
+            // One column's value.
+            row(vec![Value::Integer(2), Value::Text("ab".into())], "{}"),
+            row(vec![Value::Integer(1), Value::Text("xy".into())], "{}"),
+            // A column's type, at the same bytes.
+            row(vec![Value::Integer(1), Value::Blob(b"ab".to_vec())], "{}"),
+            row(vec![Value::Real(1.0), Value::Text("ab".into())], "{}"),
+            // A column's absence, and the order of two.
+            row(vec![Value::Integer(1)], "{}"),
+            row(vec![Value::Text("ab".into()), Value::Integer(1)], "{}"),
+            // The split between two values: "a" + "b" is not "ab" + "".
+            row(vec![Value::Integer(1), Value::Text("a".into())], "b{}"),
+            // A NULL where a column was.
+            row(vec![Value::Null, Value::Text("ab".into())], "{}"),
+        ];
+        let want = digest(&base);
+        assert_eq!(want, digest(&base.clone()), "the same row, the same hash");
+        for other in &others {
+            assert_ne!(
+                want,
+                digest(other),
+                "{other:?} hashes as {base:?}, so a save would skip writing it"
+            );
+        }
+    }
+
     #[test]
     fn a_write_goes_in_the_callers_transaction() {
         use crate::self_state::codec::{Block, Op, Version};
