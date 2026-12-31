@@ -32,10 +32,12 @@ use mimi_protocol::{ClientKeyMaterial, Frank, KeyMaterialUserCode, RoomMetaData}
 use mimi_room_policy::component_id::BASE_ROOM_POLICY;
 use mimi_room_policy::{BaseRoomPolicy, Capability};
 
+#[cfg(feature = "fail-points")]
+use super::FailPoint;
 use super::{
-    Agent, Declined, DeclinedAfterJoin, Event, FailPoint, GROUP_INFO_HEADER, HostOptions,
-    InviteConsent, InviteDetails, InviteOutcome, JoinAs, JoinedDecline, MAX_DECLINING, NotJoined,
-    NotSent, OwnRoomsJoined, PendingInvite, RECIPROCAL_GRANT_RETRY_DEADLINE, RESYNC_RETRY,
+    Agent, Declined, DeclinedAfterJoin, Event, GROUP_INFO_HEADER, HostOptions, InviteConsent,
+    InviteDetails, InviteOutcome, JoinAs, JoinedDecline, MAX_DECLINING, NotJoined, NotSent,
+    OwnRoomsJoined, PendingInvite, RECIPROCAL_GRANT_RETRY_DEADLINE, RESYNC_RETRY,
     ReciprocalAttempt, ReciprocalDecision, ReciprocalGrantWarning, RequestKey, ResyncRetry,
     SELF_ROOM_RETRY, StagedInvite, commit_request, encode, forget_group, group_info_group_id,
     held_keys, key_material_request, list_change, participants, room_of_group, unix_now,

@@ -36,12 +36,14 @@ use mimi_protocol::components::apply_commit_op;
 use mimi_protocol::{FanoutEvent, FanoutMessage, Frank, HandshakeBundle, UpdateRequest};
 use tracing::Instrument;
 
+#[cfg(feature = "fail-points")]
+use super::FailPoint;
 use super::{
-    Agent, Batch, CommitWait, Event, FailPoint, Fetching, RequestKey, StagedInvite,
-    TREE_FETCH_RETRY, WELCOME_HEADER, account_remains, bounded_take, commit_epoch, commit_rank,
-    encode, forget_group, group_info_epoch, group_info_group_id, group_info_request,
-    invites_full_problem, leaf_users, log_room_gap, merged_already, participants, proposal_wires,
-    received, removed_events, room_access, room_of_group, users_of,
+    Agent, Batch, CommitWait, Event, Fetching, RequestKey, StagedInvite, TREE_FETCH_RETRY,
+    WELCOME_HEADER, account_remains, bounded_take, commit_epoch, commit_rank, encode, forget_group,
+    group_info_epoch, group_info_group_id, group_info_request, invites_full_problem, leaf_users,
+    log_room_gap, merged_already, participants, proposal_wires, received, removed_events,
+    room_access, room_of_group, users_of,
 };
 use crate::error::RequestOutcome;
 use crate::journal::{self, Receipt};
