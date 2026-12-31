@@ -36,12 +36,12 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use common::{ALICE, BOB, Client, Running, Server, config, server};
+use common::{ALICE, BOB, Client, Running, Server, config, published_since, server};
 use mimid_agent::config::IrcSetting;
 use mimid_agent::{Config, Daemon};
 use mimid_agent_store::convert::{parse_utc_date, utc_date};
 use mimid_agent_store::record::{Delivery, Sender};
-use mimid_agent_store::{Change, State, Store};
+use mimid_agent_store::{Change, Store};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -114,21 +114,6 @@ fn has_everything(store: &Store) -> bool {
     });
     let banned = state.bans.values().any(|b| b.user == CAROL);
     from_alice.len() == 2 && from_alice.contains(&EDITED) && admin && banned
-}
-
-/// Whether a save since `seq` published a change `shown` picks.
-///
-/// A sync applies what it receives to the records as it goes and has the
-/// JMAP projection show it only at the save that ends the round
-/// (`Store::save`, which publishes the round's changes after the
-/// projection ran), so the records holding something does not yet mean
-/// JMAP shows it; that change published does (bead mimid-hehk.322).
-fn published_since(store: &Store, seq: u64, shown: impl Fn(&State, &Change) -> bool) -> bool {
-    let changes = store
-        .changes_since(seq)
-        .expect("the feed keeps the test's changes");
-    let state = store.state();
-    changes.iter().any(|(_, change)| shown(&state, change))
 }
 
 /// What bob's JMAP client reads: every object of each type, by id.

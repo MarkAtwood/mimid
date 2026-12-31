@@ -188,6 +188,32 @@ pub async fn until_store(
     }
 }
 
+/// Whether a save since `seq` published a change `shown` picks.
+///
+/// A sync applies what it receives to the records as it goes and has
+/// the JMAP projection show it only at the save that ends the round
+/// (`Store::save`, which publishes the round's changes after the
+/// projection ran), so the records holding something does not yet mean
+/// JMAP shows it; that change published does (bead mimid-hehk.322).
+///
+/// Use this inside [`until_store`] wherever the test then reads what
+/// the save writes: a `/changes` call, an EventSource or WebSocket
+/// push, or another user's rows (bead mimid-hehk.329). Waiting on the
+/// records alone can return before the save has run, and a claim that
+/// nothing changed then passes without ever giving the save its
+/// chance.
+pub fn published_since(
+    store: &mimid_agent_store::Store,
+    seq: u64,
+    shown: impl Fn(&mimid_agent_store::State, &mimid_agent_store::Change) -> bool,
+) -> bool {
+    let changes = store
+        .changes_since(seq)
+        .expect("the feed keeps the test's changes");
+    let state = store.state();
+    changes.iter().any(|(_, change)| shown(&state, change))
+}
+
 /// Waits until `probe` gives something, woken by `store`'s change feed.
 ///
 /// The asynchronous counterpart of [`until_store`], for a condition a

@@ -50,6 +50,7 @@ use common::{ALICE, BOB, Client, fixture, server};
 use futures_util::{SinkExt, StreamExt};
 use mimid_agent::Config;
 use mimid_agent::users::{UsersError, users};
+use mimid_agent_store::Change;
 use mimid_server::store::ConsentMode;
 use multi::{Multi, irc_answer, rows_of, serve_admin, session_status, websocket};
 use serde_json::{Value, json};
@@ -316,14 +317,22 @@ async fn a_user_disabled_is_let_go_at_once_and_enabled_again() {
     // A room bob makes with her arrives at the hub, and none of her rows
     // changes: nothing of the daemon's takes it.
     let before = rows_of(dir.path(), "alice");
+    let seq = daemon.bob().last_seq();
     let room = daemon
         .bob()
         .create_room(daemon.bob().new_key(), "while-away", &[ALICE.to_owned()])
         .await
         .unwrap();
-    // bob's own save of it is the event that it has gone through.
+    // bob's own SAVE of it is the event that it has gone through, not
+    // his records holding it: the claim below is that alice's rows did
+    // not change, and waiting on the records would let it pass before
+    // the save that could have changed them had run (bead
+    // mimid-hehk.329).
     common::until_store("bob's room saved", daemon.bob(), |s| {
-        s.state().room_of_uri(&room.uri).is_some()
+        common::published_since(s, seq, |state, change| {
+            matches!(change, Change::RoomAdded(key)
+                if state.rooms.get(key).is_some_and(|r| r.uri == room.uri))
+        })
     })
     .await;
     assert_eq!(rows_of(dir.path(), "alice"), before);
