@@ -360,21 +360,21 @@ pub async fn users(
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["add", name] => {
-            let (user_uri, password, live) = add(config, name).await?;
-            for line in enrolled_lines(name, &user_uri, config.key_packages, &password, live) {
+            let (user_uri, password, applied) = add(config, name).await?;
+            for line in enrolled_lines(name, &user_uri, config.key_packages, &password, applied) {
                 writeln!(out, "{line}")?;
             }
         }
         ["list"] => list(config, out).await?,
         ["disable", name] => {
-            let live = set_disabled(config, name, true).await?;
-            for line in disabled_lines(name, live) {
+            let applied = set_disabled(config, name, true).await?;
+            for line in disabled_lines(name, applied) {
                 writeln!(out, "{line}")?;
             }
         }
         ["enable", name] => {
-            let live = set_disabled(config, name, false).await?;
-            for line in enabled_lines(name, live) {
+            let applied = set_disabled(config, name, false).await?;
+            for line in enabled_lines(name, applied) {
                 writeln!(out, "{line}")?;
             }
         }
@@ -421,8 +421,21 @@ pub async fn users(
 
 /// The lines `users disable` prints, shared with the inline operator
 /// command.
-fn disabled_lines(name: &str, live: bool) -> Vec<String> {
-    vec![if live {
+/// Who carried a `users` change out, which is what its lines tell the
+/// operator (bead mimid-hehk.238): elsewhere in the agent a setter's
+/// `bool` means changed or found, and this one meant neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppliedBy {
+    /// A running daemon did it, so the user is already enrolled,
+    /// stopped or started, and its connections are already closed.
+    Daemon,
+    /// Written to the database only. No daemon runs, so it takes effect
+    /// when one next starts.
+    Database,
+}
+
+fn disabled_lines(name: &str, applied: AppliedBy) -> Vec<String> {
+    vec![if applied == AppliedBy::Daemon {
         format!(
             "Disabled {name}: its logins are refused, and the running daemon has stopped it \
              and closed its connections. Its rows are kept."
@@ -437,8 +450,8 @@ fn disabled_lines(name: &str, live: bool) -> Vec<String> {
 
 /// The lines `users enable` prints, shared with the inline operator
 /// command.
-fn enabled_lines(name: &str, live: bool) -> Vec<String> {
-    vec![if live {
+fn enabled_lines(name: &str, applied: AppliedBy) -> Vec<String> {
+    vec![if applied == AppliedBy::Daemon {
         format!("Enabled {name}: its logins work again, and the running daemon runs it.")
     } else {
         format!(
@@ -454,14 +467,14 @@ fn enrolled_lines(
     user_uri: &str,
     key_packages: u32,
     password: &str,
-    live: bool,
+    applied: AppliedBy,
 ) -> Vec<String> {
     let mut lines = vec![format!(
         "Enrolled {name} ({user_uri}): its account on the hub, its MLS identity and \
          {key_packages} KeyPackages."
     )];
     lines.extend(password_lines(password));
-    lines.push(if live {
+    lines.push(if applied == AppliedBy::Daemon {
         "The running daemon runs the user now.".to_owned()
     } else {
         "Start or restart the daemon to run the user.".to_owned()
@@ -562,7 +575,7 @@ fn database(config: &Config) -> PathBuf {
 /// asked), the admin API's errors, [`UsersError::HubAccountLeft`] if the
 /// row could not be written after the hub's account was made, and
 /// [`UsersError::Unfinished`] for a failure after the row.
-pub async fn add(config: &Config, name: &str) -> Result<(String, String, bool), UsersError> {
+pub async fn add(config: &Config, name: &str) -> Result<(String, String, AppliedBy), UsersError> {
     let admin = Admin::of(config)?;
     if !mimid_agent_core::users::is_user_name(name) || name.contains('/') {
         return Err(UsersError::Name(name.to_owned()));
@@ -583,7 +596,7 @@ pub async fn add(config: &Config, name: &str) -> Result<(String, String, bool), 
                 "live_token": live_token,
             });
             return match ask(config, at, "add", &body).await {
-                Ok(answer) => Ok((user_uri, password_of(&answer)?, true)),
+                Ok(answer) => Ok((user_uri, password_of(&answer)?, AppliedBy::Daemon)),
                 // The daemon wrote no row: the hub's account is left.
                 Err(error) if mimid_agent_core::users::named_at(&path, name)?.is_none() => {
                     Err(left(error))
@@ -610,7 +623,7 @@ pub async fn add(config: &Config, name: &str) -> Result<(String, String, bool), 
     let password = new_password(&path, &tenant)
         .await
         .map_err(unfinished("making its app password"))?;
-    Ok((user_uri, password.shown().to_owned(), false))
+    Ok((user_uri, password.shown().to_owned(), AppliedBy::Database))
 }
 
 /// The hub's half of `users add`: the name checked, then the account
@@ -651,11 +664,11 @@ pub(crate) async fn add_from_operator(
     config: &Config,
     roster: &crate::daemon::Roster,
     name: &str,
-) -> Result<(String, String, bool), UsersError> {
+) -> Result<(String, String, AppliedBy), UsersError> {
     let admin = Admin::of(config)?;
     let (user_uri, live_token) = hub_account(config, &admin, name).await?;
     let password = roster.add_user(name, &user_uri, &live_token).await?;
-    Ok((user_uri, password.shown().to_owned(), true))
+    Ok((user_uri, password.shown().to_owned(), AppliedBy::Daemon))
 }
 
 /// Opens the new user's agent under `lock`, as the daemon opens it, which
@@ -705,7 +718,11 @@ pub(crate) async fn new_password(
 /// [`UsersError::DaemonRunning`], [`UsersError::NoSuchUser`],
 /// [`UsersError::Removing`] for an enable while a user is being removed,
 /// the database's, and the daemon's.
-pub async fn set_disabled(config: &Config, name: &str, disabled: bool) -> Result<bool, UsersError> {
+pub async fn set_disabled(
+    config: &Config,
+    name: &str,
+    disabled: bool,
+) -> Result<AppliedBy, UsersError> {
     let path = database(config);
     if mimid_agent_core::users::named_at(&path, name)?.is_none() {
         return Err(UsersError::NoSuchUser(name.to_owned()));
@@ -726,19 +743,19 @@ async fn write_disabled(
     writer: &Writer,
     name: &str,
     disabled: bool,
-) -> Result<bool, UsersError> {
+) -> Result<AppliedBy, UsersError> {
     match writer {
         Writer::Here(_lock) => {
             let path = database(config);
             WriteGate::of(&path)
                 .with_turn(|| mimid_agent_core::users::set_disabled_at(&path, name, disabled))
                 .await?;
-            Ok(false)
+            Ok(AppliedBy::Database)
         }
         Writer::Daemon(at) => {
             let command = if disabled { "disable" } else { "enable" };
             ask(config, *at, command, &serde_json::json!({ "name": name })).await?;
-            Ok(true)
+            Ok(AppliedBy::Daemon)
         }
     }
 }
@@ -1113,7 +1130,7 @@ impl OperatorUsers {
                 Ok(text_lines(out))
             }
             UsersCommand::Add(name) => {
-                let (user_uri, password, live) = add_from_operator(&self.config, &roster, name)
+                let (user_uri, password, applied) = add_from_operator(&self.config, &roster, name)
                     .await
                     .map_err(boxed_error)?;
                 Ok(enrolled_lines(
@@ -1121,7 +1138,7 @@ impl OperatorUsers {
                     &user_uri,
                     self.config.key_packages,
                     &password,
-                    live,
+                    applied,
                 ))
             }
             UsersCommand::Disable(name) => {
@@ -1129,14 +1146,14 @@ impl OperatorUsers {
                     return Err(message(NOT_YOURSELF.to_owned()));
                 }
                 roster.set_disabled(name, true).await.map_err(boxed_error)?;
-                Ok(disabled_lines(name, true))
+                Ok(disabled_lines(name, AppliedBy::Daemon))
             }
             UsersCommand::Enable(name) => {
                 roster
                     .set_disabled(name, false)
                     .await
                     .map_err(boxed_error)?;
-                Ok(enabled_lines(name, true))
+                Ok(enabled_lines(name, AppliedBy::Daemon))
             }
             UsersCommand::Password(name) => {
                 let password = roster.password(name).await.map_err(boxed_error)?;

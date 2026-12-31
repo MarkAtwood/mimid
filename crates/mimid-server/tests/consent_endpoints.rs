@@ -178,7 +178,7 @@ async fn request_is_accepted_and_cancel_is_accepted_with_or_without_a_match() {
     // bob's Consent record shows the request (bead mimid-1wgh.12.43).
     let records = b.store.consent_records(BOB).await.unwrap();
     assert_eq!(records.len(), 1);
-    assert!(records[0].as_target() && records[0].requested);
+    assert!(records[0].owner_is_target() && records[0].requested);
     assert_eq!(records[0].requester_uri, ALICE);
     assert_eq!(records[0].room_id.as_deref(), Some(ROOM1));
     assert_eq!(records[0].decision, None);
@@ -217,7 +217,7 @@ async fn grant_and_revoke_are_accepted() {
     // alice's Consent record shows bob's grant (bead mimid-1wgh.12.43).
     let records = a.store.consent_records(ALICE).await.unwrap();
     assert_eq!(records.len(), 1);
-    assert!(!records[0].as_target() && !records[0].requested);
+    assert!(!records[0].owner_is_target() && !records[0].requested);
     assert_eq!(records[0].target_uri, BOB);
     assert_eq!(records[0].room_id, None);
     assert_eq!(records[0].decision, Some(ConsentDecision::Grant));

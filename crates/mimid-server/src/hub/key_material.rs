@@ -26,7 +26,7 @@
 //!    [`LocalKeyMaterial`] the hub was given ([`Hub::with_local_key_material`]),
 //!    with the hub's domain as `From` and the required components, and its
 //!    response is returned as is (decision mimid-1wgh.7.11). A hub given
-//!    none answers [`HubError::NotImplemented`] (decision mimid-1wgh.6.64).
+//!    none answers [`HubError::NotConfigured`] (decision mimid-1wgh.6.64).
 //! 9. The request bytes, as received, go to the target user's provider
 //!    ([`PeerClient::key_material`](crate::peer::PeerClient::key_material)),
 //!    with the required components in its #190 extensions if that peer
@@ -178,7 +178,7 @@ pub(super) async fn key_material(
     // reaches its provider (decision mimid-1wgh.52); the path keeps the
     // signed form, which the target's provider checks byte for byte.
     let Some(target_domain) =
-        identity_domain(super::state::lookup_uri(target_user, "targetUser").as_bytes())
+        identity_domain(super::state::normalized_for_lookup(target_user, "targetUser").as_bytes())
     else {
         return refuse(target_user, "targetUser names no provider domain");
     };
@@ -188,7 +188,7 @@ pub(super) async fn key_material(
         let local = hub
             .local_key_material
             .as_ref()
-            .ok_or(HubError::NotImplemented("keyMaterial for local users"))?;
+            .ok_or(HubError::NotConfigured("keyMaterial for local users"))?;
         let response = local
             .key_material(target_user, &hub.domain, request, &required)
             .await
@@ -261,8 +261,8 @@ pub(super) async fn key_material(
 /// *surprising*. A store failure leaves it unobserved.
 async fn note_consent(hub: &Hub, target_domain: &Domain, requester: &str, target_user: &str) {
     use mimid_telemetry::peer_deviation::Kind;
-    let requester = super::state::lookup_uri(requester, "requestingUser");
-    let target = super::state::lookup_uri(target_user, "targetUser");
+    let requester = super::state::normalized_for_lookup(requester, "requestingUser");
+    let target = super::state::normalized_for_lookup(target_user, "targetUser");
     let records = match hub.store.consent_records(&requester).await {
         Ok(records) => records,
         Err(error) => {

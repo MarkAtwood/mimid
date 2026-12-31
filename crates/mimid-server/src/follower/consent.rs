@@ -75,7 +75,7 @@ use std::time::Duration;
 
 use super::{Follower, FollowerError};
 use crate::config::Domain;
-use crate::hub::{identity_domain, lookup_uri, user_uri_domain};
+use crate::hub::{identity_domain, normalized_for_lookup, user_uri_domain};
 use crate::peer::PeerError;
 use crate::store::{
     ConsentDecision, ConsentKey, ConsentPatch, ConsentRefusal, ConsentSnapshot, ReceivedConsent,
@@ -179,9 +179,9 @@ async fn snapshot_for(
     store: &Store,
     request: &KeyMaterialRequestTbs,
 ) -> Result<Option<ConsentSnapshot>, StoreError> {
-    let target = lookup_uri(request.target_user.as_str(), "targetUser");
-    let requester = lookup_uri(request.requesting_user.as_str(), "requestingUser");
-    let room = lookup_uri(request.room_id.as_str(), "roomId");
+    let target = normalized_for_lookup(request.target_user.as_str(), "targetUser");
+    let requester = normalized_for_lookup(request.requesting_user.as_str(), "requestingUser");
+    let room = normalized_for_lookup(request.room_id.as_str(), "roomId");
     match store.consent_snapshot(&target, &requester, &room).await {
         Ok(snapshot) => Ok(Some(snapshot)),
         Err(StoreError::Corrupt(what)) => {
@@ -397,8 +397,8 @@ impl Follower {
                 return refuse(ConsentViolation::UriTooLong);
             }
         }
-        let requester = lookup_uri(entry.requester_uri.as_str(), "requesterUri");
-        let target = lookup_uri(entry.target_uri.as_str(), "targetUri");
+        let requester = normalized_for_lookup(entry.requester_uri.as_str(), "requesterUri");
+        let target = normalized_for_lookup(entry.target_uri.as_str(), "targetUri");
         let (local, remote) = match endpoint {
             Endpoint::RequestConsent => (&target, &requester),
             Endpoint::UpdateConsent => (&requester, &target),
@@ -418,7 +418,7 @@ impl Follower {
         let room_id = entry
             .room_id
             .as_ref()
-            .map(|room| lookup_uri(room.as_str(), "roomId"));
+            .map(|room| normalized_for_lookup(room.as_str(), "roomId"));
         let key = ConsentKey {
             requester_uri: &requester,
             target_uri: &target,

@@ -359,7 +359,7 @@ async fn relay_must_be_set_once() {
     let p = Provider::start(&mock.base, false).await;
     let err = p.relay_update().await.unwrap_err();
     assert!(
-        matches!(err, FollowerError::NotImplemented("relay")),
+        matches!(err, FollowerError::NotConfigured("relay")),
         "{err:?}"
     );
     mock.assert_untouched("no relay");

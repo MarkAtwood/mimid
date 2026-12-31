@@ -33,7 +33,7 @@ pub fn sender_msg_id(accepted_at: u64, id: &MessageId) -> String {
 /// The longest `topicId` mapped, in octets: draft-atwood-jmap-chat-00
 /// §Message `topicId` ("MUST NOT exceed 255 bytes"), which
 /// draft-atwood-jmap-chat-mimi-00 §Topics carries over to MIMI's (decision
-/// mimid-1wgh.13.4). Sending holds to it too ([`check_topic_id`]), so a
+/// mimid-1wgh.13.4). Sending holds to it too ([`is_sendable_topic_id`]), so a
 /// sent topic renders back as sent.
 pub const MAX_TOPIC_ID_LEN: usize = 255;
 
@@ -53,7 +53,7 @@ pub fn topic_id(octets: &[u8]) -> Option<String> {
 /// topic, and at most [`MAX_TOPIC_ID_LEN`] octets, so that
 /// [`topic_id`] maps it back to itself.
 #[must_use]
-pub fn check_topic_id(topic: &str) -> bool {
+pub fn is_sendable_topic_id(topic: &str) -> bool {
     !topic.is_empty() && topic.len() <= MAX_TOPIC_ID_LEN
 }
 
@@ -218,12 +218,12 @@ mod tests {
         assert_eq!(topic_id(&[b'a'; 256]), None);
         // What may be sent is what maps back to itself.
         for sent in ["plans", "é", &"a".repeat(MAX_TOPIC_ID_LEN)] {
-            assert!(check_topic_id(sent));
+            assert!(is_sendable_topic_id(sent));
             assert_eq!(topic_id(sent.as_bytes()).as_deref(), Some(sent));
         }
-        assert!(!check_topic_id(""));
-        assert!(!check_topic_id(&"a".repeat(MAX_TOPIC_ID_LEN + 1)));
-        assert!(!check_topic_id(&"é".repeat(128)));
+        assert!(!is_sendable_topic_id(""));
+        assert!(!is_sendable_topic_id(&"a".repeat(MAX_TOPIC_ID_LEN + 1)));
+        assert!(!is_sendable_topic_id(&"é".repeat(128)));
     }
 
     #[test]

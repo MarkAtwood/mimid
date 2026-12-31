@@ -154,7 +154,7 @@ use super::relay::LocalUser;
 use crate::config::Domain;
 use crate::http::MAX_BODY_LEN;
 use crate::hub::{
-    Clock, Hub, LocalKeyMaterial, LocalKeyMaterialFuture, identity_domain, lookup_uri,
+    Clock, Hub, LocalKeyMaterial, LocalKeyMaterialFuture, identity_domain, normalized_for_lookup,
     user_uri_domain,
 };
 use crate::store::{
@@ -1164,7 +1164,7 @@ impl KeyPackages {
         // The signed targetUser and the path agree byte for byte above; the
         // user is looked up by the RFC 3986 §6.2.2 normal form (decision
         // mimid-1wgh.52).
-        let user = lookup_uri(target_user, "targetUser");
+        let user = normalized_for_lookup(target_user, "targetUser");
         // protocol-07 §2.1; decision mimid-1wgh.6.76
         if user_uri_domain(&user).as_ref() != Some(&self.domain) {
             return refuse(target_user, "targetUser is not a user of this provider");
@@ -1303,8 +1303,8 @@ impl KeyPackages {
         // Consent records are keyed by RFC 3986 normal form (decision
         // mimid-1wgh.52), as the pre-check above used; the claim's
         // transaction must read the same rows.
-        let requester = lookup_uri(tbs.requesting_user.as_str(), "requestingUser");
-        let room = lookup_uri(tbs.room_id.as_str(), "roomId");
+        let requester = normalized_for_lookup(tbs.requesting_user.as_str(), "requestingUser");
+        let room = normalized_for_lookup(tbs.room_id.as_str(), "roomId");
         let claim = KeyPackageClaim {
             user_uri: &user,
             requester: &requester,

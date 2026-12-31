@@ -106,7 +106,7 @@ pub use key_material::{LocalKeyMaterial, LocalKeyMaterialError, LocalKeyMaterial
 use keys::HubSigningKey;
 pub use state::normalized_uri;
 pub(crate) use state::{
-    identity_domain, lookup_uri, note_non_user_uri, room_uri_domain, user_uri_domain,
+    identity_domain, normalized_for_lookup, note_non_user_uri, room_uri_domain, user_uri_domain,
 };
 
 /// RFC 9420 §17.1: `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`, the only
@@ -663,7 +663,7 @@ impl Hub {
     ///
     /// # Errors
     ///
-    /// [`HubError::NotImplemented`] without a peer map,
+    /// [`HubError::NotConfigured`] without a peer map,
     /// [`HubError::AssetRefused`] if the request or URL is refused,
     /// [`HubError::AssetFetch`], [`HubError::AssetStatus`] or
     /// [`HubError::AssetTooLarge`] if the fetch fails.
@@ -675,7 +675,7 @@ impl Hub {
         let peers = self
             .peers
             .as_ref()
-            .ok_or(HubError::NotImplemented("proxyDownload"))?;
+            .ok_or(HubError::NotConfigured("proxyDownload"))?;
         if !peers.knows(from) {
             return Err(HubError::AssetRefused(assets::AssetRefusal::NotAPeer));
         }
@@ -731,7 +731,7 @@ impl Hub {
         let peers = self
             .peers
             .as_ref()
-            .ok_or(HubError::NotImplemented("proxyDownload"))?;
+            .ok_or(HubError::NotConfigured("proxyDownload"))?;
         let url = assets::check_url(peers, download_url).map_err(HubError::AssetRefused)?;
         assets::fetch_up_to(self.asset_client.as_ref(), url, limit).await
     }
@@ -1155,12 +1155,12 @@ impl Hub {
         requester: &str,
         room_id: &str,
     ) -> bool {
-        let target = lookup_uri(target_user, "targetUser");
+        let target = normalized_for_lookup(target_user, "targetUser");
         if identity_domain(target.as_bytes()).as_ref() != Some(&self.domain) {
             return false;
         }
-        let requester = lookup_uri(requester, "requestingUser");
-        let room_id = lookup_uri(room_id, "roomId");
+        let requester = normalized_for_lookup(requester, "requestingUser");
+        let room_id = normalized_for_lookup(room_id, "roomId");
         let _gate = self.gate.read().await;
         let Ok(held) = self.hold(room_id.as_ref()).await else {
             return false;
@@ -1178,7 +1178,7 @@ impl Hub {
             let Ok(user) = std::str::from_utf8(&user) else {
                 continue;
             };
-            let user = lookup_uri(user, "participant");
+            let user = normalized_for_lookup(user, "participant");
             target_listed |= user == target.as_ref();
             requester_listed |= user == requester.as_ref();
         }
@@ -1217,7 +1217,7 @@ impl Hub {
             let listed: Vec<String> = participants
                 .iter()
                 .filter_map(|(bytes, _)| std::str::from_utf8(bytes).ok())
-                .map(|text| lookup_uri(text, "participant").into_owned())
+                .map(|text| normalized_for_lookup(text, "participant").into_owned())
                 .collect();
             if !listed.iter().any(|listed| listed == user) {
                 continue;
@@ -1557,7 +1557,7 @@ impl Hub {
     ///
     /// Returns [`HubError::InvalidRequest`] if `request` does not decode,
     /// [`HubError::NoSuchRoom`] if its `roomId` is not hosted here,
-    /// [`HubError::NotImplemented`] if `target_user` is a user of this
+    /// [`HubError::NotConfigured`] if `target_user` is a user of this
     /// provider and the hub has no [`LocalKeyMaterial`],
     /// [`HubError::LocalKeyMaterial`] if that fails, [`HubError::Peer`] if
     /// the target provider cannot be
@@ -1960,9 +1960,14 @@ pub enum HubError {
     /// SPEC.
     #[error("the room is closed already")]
     RoomClosed,
-    /// The endpoint is not implemented yet.
-    #[error("{0} is not implemented")]
-    NotImplemented(&'static str),
+    /// This hub was built without the part the endpoint needs: a peer
+    /// client, a relay or a source of KeyPackages. Every endpoint is
+    /// implemented; the `mimid` binary always supplies these, so only an
+    /// embedder or a test meets this. The answer stays `501`, which from
+    /// the peer's side is what happened: this provider does not serve
+    /// the endpoint.
+    #[error("{0} is not configured")]
+    NotConfigured(&'static str),
     /// A proxyDownload request refused before any fetch (protocol-07
     /// §5.10.2).
     #[error("proxyDownload refused")]
@@ -2263,7 +2268,7 @@ impl HubError {
             | Self::NotAbandoned
             | Self::OverQuota { .. }
             | Self::RoomClosed
-            | Self::NotImplemented(_)
+            | Self::NotConfigured(_)
             | Self::AssetRefused(_)
             | Self::AssetFetch(_)
             | Self::AssetStatus(_)

@@ -830,7 +830,7 @@ pub enum Topic {
     OfReply,
     /// No topic, even for a reply.
     Absent,
-    /// This topic: a `topicId` for which [`crate::convert::check_topic_id`]
+    /// This topic: a `topicId` for which [`crate::convert::is_sendable_topic_id`]
     /// holds, as UTF-8.
     Id(String),
 }
@@ -906,7 +906,9 @@ impl Store {
                     .and_then(|message| message.topic_id.clone())
             })),
             Topic::Absent => Ok(None),
-            Topic::Id(topic) if crate::convert::check_topic_id(topic) => Ok(Some(topic.clone())),
+            Topic::Id(topic) if crate::convert::is_sendable_topic_id(topic) => {
+                Ok(Some(topic.clone()))
+            }
             Topic::Id(_) => Err(AgentError::Invalid(format!(
                 "a topicId is 1 to {} octets",
                 crate::convert::MAX_TOPIC_ID_LEN
@@ -2173,7 +2175,7 @@ impl Store {
     /// [`ActionError::NotReferable`] for one to a notice or to a message
     /// of another room, and [`ActionError::Agent`] with
     /// `AgentError::Invalid` for a [`Topic::Id`] that
-    /// [`crate::convert::check_topic_id`] refuses. Nothing is then sent.
+    /// [`crate::convert::is_sendable_topic_id`] refuses. Nothing is then sent.
     #[tracing::instrument(
         level = "debug",
         name = "store_send",

@@ -1557,6 +1557,23 @@ async fn open_direct_adopts_a_one_to_one_room_deleted_here() {
     assert_eq!(got.room, direct.uri);
 }
 
+/// Oracle: bead mimid-hehk.238 item 1, and the front-end protocol note
+/// §4.4, which gives `SetMessageExpiry` the `changed` member: setting
+/// the room's expiry to what it already is changes nothing, and a room
+/// that is not there changes nothing either.
+#[tokio::test]
+async fn setting_a_rooms_expiry_to_what_it_is_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_alice, bob, _room, room_key, _changes) = alice_and_bob(dir.path()).await;
+    assert!(!bob.set_message_expiry("nosuchroom", Some(60)), "no room");
+    assert!(bob.set_message_expiry(&room_key, Some(60)), "set");
+    assert!(!bob.set_message_expiry(&room_key, Some(60)), "set again");
+    assert!(bob.set_message_expiry(&room_key, None), "cleared");
+    assert!(!bob.set_message_expiry(&room_key, None), "cleared again");
+    // 0 and None are one policy, so neither changes the other.
+    assert!(!bob.set_message_expiry(&room_key, Some(0)), "zero is none");
+}
+
 /// The bodies of `page`.
 fn bodies(page: &mimid_agent_store::Page) -> Vec<&str> {
     page.messages.iter().map(|m| m.body.as_str()).collect()

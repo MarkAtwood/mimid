@@ -33,7 +33,7 @@ use mimi_protocol::ConsentOperation;
 
 use crate::follower::Follower;
 use crate::follower::consent::ConsentSendError;
-use crate::hub::{lookup_uri, user_uri_domain};
+use crate::hub::{normalized_for_lookup, user_uri_domain};
 use crate::store::{ConsentDecision, ConsentKey, ConsentMode, ConsentPatch, ConsentRecord, Store};
 use crate::stream::auth::Account;
 use crate::stream::bus::{Change, ChangeBus};
@@ -136,7 +136,7 @@ impl<'a> Cx<'a> {
             store,
             follower,
             bus,
-            owner: lookup_uri(caller.user().as_str(), "userUri").into_owned(),
+            owner: normalized_for_lookup(caller.user().as_str(), "userUri").into_owned(),
             account_id: caller.account_id().to_owned(),
         }
     }
@@ -258,7 +258,7 @@ impl Cx<'_> {
     ) -> Result<(Scope, bool, Option<ConsentDecision>), Refusal> {
         let invalid = |property: &str| refusal("invalidProperties", Some(&[property]));
         let user = |property: &'static str, text: &str| -> Result<String, Refusal> {
-            let uri = lookup_uri(text, property).into_owned();
+            let uri = normalized_for_lookup(text, property).into_owned();
             // protocol-07 §2.1: a user URI (decision mimid-1wgh.6.76).
             if user_uri_domain(&uri).is_none() {
                 return Err(invalid(property));
@@ -269,7 +269,9 @@ impl Cx<'_> {
         let target = user("targetUri", &create.target_uri)?;
         let room = match create.room.as_deref() {
             None => None,
-            Some(text) if !text.is_empty() => Some(lookup_uri(text, "roomId").into_owned()),
+            Some(text) if !text.is_empty() => {
+                Some(normalized_for_lookup(text, "roomId").into_owned())
+            }
             Some(_) => return Err(invalid("roomId")),
         };
         let as_target = target == self.owner;
@@ -367,7 +369,7 @@ impl Cx<'_> {
         else {
             return Ok(Err(refusal("notFound", None)));
         };
-        let as_target = record.as_target();
+        let as_target = record.owner_is_target();
         if as_target && requested.is_some() {
             return Ok(Err(refusal("invalidProperties", Some(&["requested"]))));
         }
@@ -451,7 +453,7 @@ impl Cx<'_> {
         else {
             return Ok(Err(refusal("notFound", None)));
         };
-        if !record.as_target()
+        if !record.owner_is_target()
             && record.requested
             && let Err(error) = self
                 .follower

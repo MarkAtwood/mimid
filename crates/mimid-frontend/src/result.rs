@@ -509,8 +509,14 @@ pub struct ActionResult {
     /// since the action's `Changed` carries the stub (decision
     /// mimid-1wgh.346 item 3).
     pub record: Option<RecordImage>,
-    /// The `bool` the Store method returned: whether it found or changed
-    /// anything, or for `OpenDirect` whether it made a room.
+    /// Whether the Store method changed anything, and for `OpenDirect`
+    /// whether it made a room.
+    ///
+    /// `MarkRead` is narrower and says whether the read started the
+    /// message's expiry, not whether it recorded a read: the Store
+    /// method's `bool` carries that for the JMAP front end's
+    /// read-and-burn, which deletes the message itself when the read
+    /// rule will not (bead mimid-hehk.238 item 1).
     pub changed: Option<bool>,
     /// Anything else the Store method returned, as the image of its serde
     /// JSON form (decision mimid-1wgh.261's rule), or text.

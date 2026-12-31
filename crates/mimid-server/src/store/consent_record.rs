@@ -44,7 +44,7 @@ pub struct ConsentRecord {
 
 impl ConsentRecord {
     /// Whether the owner is the target of the scope.
-    pub fn as_target(&self) -> bool {
+    pub fn owner_is_target(&self) -> bool {
         self.owner_uri == self.target_uri
     }
 }
@@ -933,7 +933,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(made.requested && made.as_target());
+        assert!(made.requested && made.owner_is_target());
         let cancel = ConsentPatch {
             requested: Some(false),
             ..ConsentPatch::default()

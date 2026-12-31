@@ -505,19 +505,27 @@ impl Store {
     /// Sets the local expiry policy of room `key`
     /// ([`Room::message_expiry_seconds`]; 0 or `None` for none), a
     /// [`Change::RoomChanged`]; messages it makes due go at the next
-    /// [`Store::expire_now`]. False if there is no such room.
+    /// [`Store::expire_now`].
+    ///
+    /// Whether it changed the policy: false for a room that is not
+    /// there, and false for one whose policy is `seconds` already. This
+    /// return is the front-end protocol's `changed`
+    /// (docs/design/agent-frontend-protocol.md §4.4), which said `true`
+    /// for a room that existed however little happened (bead
+    /// mimid-hehk.238 item 1).
     pub fn set_message_expiry(&self, key: &str, seconds: Option<u64>) -> bool {
         let seconds = seconds.filter(|s| *s > 0);
         let mut state = self.state();
         let Some(room) = state.rooms.get_mut(key) else {
             return false;
         };
-        if room.message_expiry_seconds != seconds {
-            room.message_expiry_seconds = seconds;
-            drop(state);
-            self.record([Change::RoomChanged(key.to_owned())]);
-            self.want_expiry();
+        if room.message_expiry_seconds == seconds {
+            return false;
         }
+        room.message_expiry_seconds = seconds;
+        drop(state);
+        self.record([Change::RoomChanged(key.to_owned())]);
+        self.want_expiry();
         true
     }
 }

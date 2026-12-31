@@ -8,7 +8,7 @@
 //!
 //! The key columns hold the URIs in RFC 3986 §6.2.2 normal form (scheme and
 //! host in lowercase, percent-encoding normalized; see
-//! `hub::lookup_uri`), so two spellings of one request share a row. The
+//! `hub::normalized_for_lookup`), so two spellings of one request share a row. The
 //! migration's comments say "as received"; that predates the normalization
 //! and is wrong for these columns. The `entry` column is still the
 //! ConsentEntry byte for byte as received.

@@ -930,7 +930,7 @@ fn respond_follower(result: Result<Response, FollowerError>) -> Response {
             tracing::debug!(error = &error as &dyn Error, "fanout refused");
             return problem(StatusCode::FORBIDDEN, "not-room-hub");
         }
-        FollowerError::NotImplemented(_) => (StatusCode::NOT_IMPLEMENTED, "not-implemented"),
+        FollowerError::NotConfigured(_) => (StatusCode::NOT_IMPLEMENTED, "not-implemented"),
         // Bead mimid-7yn7.10: the inbound keyMaterial rate limit, checked
         // before any KeyPackage is claimed.
         FollowerError::KeyMaterial(KeyMaterialError::RateLimited { retry_after_s }) => {
@@ -973,7 +973,7 @@ fn respond(result: Result<Vec<u8>, HubError>) -> Response {
         HubError::Busy { retry_after_s } => return too_many_requests(*retry_after_s),
         HubError::NoSuchRoom => (StatusCode::NOT_FOUND, "no-such-room"),
         HubError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "undecodable-request"),
-        HubError::NotImplemented(_) => (StatusCode::NOT_IMPLEMENTED, "not-implemented"),
+        HubError::NotConfigured(_) => (StatusCode::NOT_IMPLEMENTED, "not-implemented"),
         // protocol-07 §5.10.2: not an open proxy.
         HubError::AssetRefused(_) => (StatusCode::FORBIDDEN, "asset-refused"),
         // This server's own asset URL, naming no blob (bead mimid-1wgh.14).
@@ -1230,7 +1230,7 @@ mod tests {
             for error in [
                 HubError::NoSuchRoom,
                 HubError::InvalidRequest(mimi_mls::tls_codec::Error::EndOfStream),
-                HubError::NotImplemented("proxyDownload"),
+                HubError::NotConfigured("proxyDownload"),
                 HubError::UnverifiedAbusiveMessage { index: 0 },
                 HubError::ReportNotAllowed,
             ] {
@@ -1246,7 +1246,7 @@ mod tests {
                 FollowerError::BodyTooLarge,
                 FollowerError::NotAPeer,
                 FollowerError::NotRoomHub,
-                FollowerError::NotImplemented("proxyDownload"),
+                FollowerError::NotConfigured("proxyDownload"),
             ] {
                 respond_follower(Err(error));
             }

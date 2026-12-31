@@ -712,7 +712,7 @@ async fn local_target_is_not_implemented() {
         .key_material(alice, &domain_of("b.example"), &request(&ask))
         .await;
     assert!(
-        matches!(result, Err(HubError::NotImplemented(_))),
+        matches!(result, Err(HubError::NotConfigured(_))),
         "{result:?}"
     );
     let (status, body) = f

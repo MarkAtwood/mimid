@@ -363,7 +363,7 @@ fn hub_failed(error: &HubError) -> Refused {
         HubError::AssetFetch(_) | HubError::AssetStatus(_) => {
             (StatusCode::BAD_GATEWAY, "asset-provider-failed")
         }
-        HubError::NotImplemented(_) => (StatusCode::NOT_IMPLEMENTED, "not-implemented"),
+        HubError::NotConfigured(_) => (StatusCode::NOT_IMPLEMENTED, "not-implemented"),
         _ => {
             tracing::error!(
                 name: "asset_fetch_failed",

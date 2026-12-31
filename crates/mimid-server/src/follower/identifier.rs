@@ -41,7 +41,7 @@ use mimi_protocol::{
 };
 
 use super::{Follower, FollowerError};
-use crate::hub::{lookup_uri, user_uri_domain};
+use crate::hub::{normalized_for_lookup, user_uri_domain};
 
 impl Follower {
     /// protocol-07 §5.8 `POST /identifierQuery/{domain}`: answers `body`,
@@ -116,7 +116,7 @@ impl Follower {
             // RFC 3986 §6.2.2 equivalence is the clear meaning of "matches
             // exactly" (decision mimid-1wgh.52); the answer is the URI in
             // its normal form.
-            let uri = lookup_uri(&uri, "searchValue").into_owned();
+            let uri = normalized_for_lookup(&uri, "searchValue").into_owned();
             match &named {
                 Some(earlier) if *earlier != uri => {
                     return Ok((IdentifierQueryCode::NotFound, None));

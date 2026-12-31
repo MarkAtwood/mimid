@@ -294,7 +294,7 @@ impl Follower {
     fn relay(&self) -> Result<&Relay, FollowerError> {
         self.relay
             .get()
-            .ok_or(FollowerError::NotImplemented("relay"))
+            .ok_or(FollowerError::NotConfigured("relay"))
     }
 
     /// Relays `user`'s TLS-encoded `UpdateRequest` to the hub of `room_id`
@@ -309,7 +309,7 @@ impl Follower {
     ///
     /// # Errors
     ///
-    /// Returns [`FollowerError::NotImplemented`] if the follower has no
+    /// Returns [`FollowerError::NotConfigured`] if the follower has no
     /// relay, [`FollowerError::Relay`] if relaying fails, and the errors of
     /// storing the FanoutMessage, among them [`FollowerError::Store`] and
     /// [`FollowerError::TimestampOutOfRange`]. If storing fails after the
@@ -417,7 +417,7 @@ impl Follower {
     ///
     /// # Errors
     ///
-    /// Returns [`FollowerError::NotImplemented`] if the follower has no
+    /// Returns [`FollowerError::NotConfigured`] if the follower has no
     /// relay, [`FollowerError::Relay`] if relaying fails, and the errors of
     /// storing the FanoutMessage, which the caller handles by retrying as
     /// for [`Follower::relay_update`].
@@ -678,7 +678,7 @@ impl Follower {
     /// # Errors
     ///
     /// Returns [`FollowerError::InvalidRequest`] if `request` is not exactly
-    /// one [`KeyMaterialRequest`], [`FollowerError::NotImplemented`] if the
+    /// one [`KeyMaterialRequest`], [`FollowerError::NotConfigured`] if the
     /// follower has no [`KeyPackages`], and [`FollowerError::KeyMaterial`]
     /// if serving fails.
     pub async fn key_material(
@@ -709,7 +709,7 @@ impl Follower {
         let Some(key_packages) = &self.key_packages else {
             KeyMaterialRequest::tls_deserialize_exact(request)
                 .map_err(FollowerError::InvalidRequest)?;
-            return Err(FollowerError::NotImplemented("keyMaterial for local users"));
+            return Err(FollowerError::NotConfigured("keyMaterial for local users"));
         };
         key_packages
             .serve_key_material_requiring(from, target_user, request, required_components)
@@ -764,9 +764,13 @@ pub enum FollowerError {
     /// about whether a gap can be filled and is retried.
     #[error("the room's hub refused or failed a request")]
     Peer(#[source] Box<crate::peer::PeerError>),
-    /// The endpoint is not implemented yet.
-    #[error("{0} is not implemented")]
-    NotImplemented(&'static str),
+    /// This follower was built without the part the endpoint needs: its
+    /// relay, or a source of KeyPackages. Every endpoint is implemented;
+    /// the `mimid` binary always supplies these, so only an embedder or
+    /// a test meets this. The answer stays `501`, which from the peer's
+    /// side is what happened: this provider does not serve the endpoint.
+    #[error("{0} is not configured")]
+    NotConfigured(&'static str),
     /// Serving keyMaterial failed.
     #[error("keyMaterial failed")]
     KeyMaterial(#[source] KeyMaterialError),

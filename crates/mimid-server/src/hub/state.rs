@@ -98,7 +98,10 @@ fn normalize_percent(text: &str) -> String {
 /// [`normalized_uri`], logging at DEBUG when it changes `uri`, so a lookup
 /// that succeeded only after normalizing can be seen (decision
 /// mimid-1wgh.52: lenient on clear meaning, logged).
-pub(crate) fn lookup_uri<'a>(uri: &'a str, field: &'static str) -> std::borrow::Cow<'a, str> {
+pub(crate) fn normalized_for_lookup<'a>(
+    uri: &'a str,
+    field: &'static str,
+) -> std::borrow::Cow<'a, str> {
     let normalized = normalized_uri(uri);
     if let std::borrow::Cow::Owned(canonical) = &normalized {
         tracing::debug!(
