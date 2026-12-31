@@ -2531,7 +2531,7 @@ async fn websocket(
         tracing::info!(
             name: "agent_session_revoked",
             front_end = "jmap-websocket",
-            credential = %id,
+            credential_id = %id,
             "a JMAP WebSocket closed: its credential was revoked"
         );
         close.close(CloseCode::POLICY_VIOLATION, "credential revoked");

@@ -48,6 +48,8 @@
 //! | `retry_after_s` | The seconds of an HTTP `Retry-After`, sent or received. |
 //! | `retry_in_ms` | A local backoff delay in milliseconds: a store retry, a circuit breaker, a reconnect. |
 //! | `due_in_ms` | Milliseconds until something falls due that nothing has failed at. |
+//! | `credential` | An app password's or agent token's name. |
+//! | `credential_id` | Its row in the credential table, where the name is not to hand. |
 //! | `cert_source` | Where a TLS certificate came from (`local-ca`, `files`). |
 //! | `log_source` | Where a did:webvh log came from (`endpoint`, `log_file`). |
 //!
