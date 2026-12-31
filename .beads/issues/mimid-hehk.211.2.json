@@ -8,5 +8,18 @@
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-31T04:03:35.483275244Z",
   "created_by": "claude-code/6ef004e3",
-  "updated_at": "2026-12-31T04:03:35.483275244Z"
+  "updated_at": "2026-12-31T04:03:35.483275244Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.211.2",
+      "depends_on_id": "mimid-hehk.211",
+      "type": "parent-child",
+      "created_at": "2026-12-31T04:03:36.40664592Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
 }
