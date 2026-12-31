@@ -457,7 +457,7 @@ pub async fn forwarded_certificate(
             }
         } else {
             tracing::debug!(
-                peer = ?peer,
+                remote = ?peer,
                 trusted,
                 count = values.len(),
                 "client certificate header not accepted; removed"

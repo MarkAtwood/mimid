@@ -466,7 +466,7 @@ fn refused(peer: Peer, reason: &'static str) {
         tracing::info!(
             name: "frontend_socket_refused",
             transport = peer.transport(),
-            peer = %peer.source(),
+            remote = %peer.source(),
             reason,
             suppressed,
             "a front-end connection was refused"
@@ -638,7 +638,7 @@ fn admitted(shared: &Shared, peer: Peer, login: &Login, front_end: &str, instanc
         tracing::info!(
             name: "agent_login",
             front_end = peer.transport(),
-            peer = %peer.source(),
+            remote = %peer.source(),
             mechanism = "hello",
             credential = %login.name,
             front_end_name = %front_end,
@@ -658,7 +658,7 @@ async fn hello_failed(shared: &Shared, peer: Peer, reason: &'static str, name: O
         tracing::warn!(
             name: "agent_login_slowed",
             front_end = peer.transport(),
-            peer = %source,
+            remote = %source,
             failures = failure.failures,
             "failed logins from this source are now answered slowly"
         );
@@ -667,7 +667,7 @@ async fn hello_failed(shared: &Shared, peer: Peer, reason: &'static str, name: O
         tracing::info!(
             name: "agent_login_failed",
             front_end = peer.transport(),
-            peer = %source,
+            remote = %source,
             mechanism = "hello",
             reason,
             "a front end's hello credential failed"

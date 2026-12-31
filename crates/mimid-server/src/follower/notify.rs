@@ -285,7 +285,7 @@ impl Follower {
         skip_all,
         fields(
             room_id = %room_id,
-            from = %from,
+            peer = %from,
             fanout_seq = sequences.first,
             last_fanout_seq = sequences.last,
             messages = tracing::field::Empty
@@ -321,7 +321,7 @@ impl Follower {
                 tracing::warn!(
                     name: "fanout_sequence_ignored",
                     room_id,
-                    %from,
+                    peer = %from,
                     first = sequences.first,
                     last = sequences.last,
                     messages = received.len(),
@@ -352,7 +352,7 @@ impl Follower {
                 tracing::warn!(
                     name: "fanout_group_mismatch",
                     room_id,
-                    %from,
+                    peer = %from,
                     suppressed,
                     "fanout names an MLS group other than the room's"
                 );
@@ -366,7 +366,7 @@ impl Follower {
         tracing::info!(
             name: "fanout_accepted",
             room_id,
-            %from,
+            peer = %from,
             messages = received.len(),
             new = appended.new_seqs.len(),
             "fanout accepted"
@@ -534,7 +534,7 @@ impl Follower {
                     tracing::warn!(
                         name: "catch_up_gap_unfillable",
                         room_id,
-                        hub = %hub,
+                        peer = %hub,
                         lost_from = wanted,
                         lost_to,
                         oldest_held,
@@ -561,7 +561,7 @@ impl Follower {
                     tracing::warn!(
                         name: "catch_up_refused",
                         room_id,
-                        hub = %hub,
+                        peer = %hub,
                         code = ?answer.result.response_code(),
                         suppressed,
                         "the room's hub refused catch-up"
@@ -607,7 +607,7 @@ impl Follower {
                     tracing::warn!(
                         name: "catch_up_did_not_advance",
                         room_id,
-                        %hub,
+                        peer = %hub,
                         asked_from = from,
                         highest_given = last,
                         suppressed,
@@ -765,9 +765,9 @@ impl Follower {
             tracing::info!(
                 name: "catch_up_probe_recovered",
                 room_id,
-                %hub,
+                peer = %hub,
                 recovered,
-                from = highest,
+                asked_from = highest,
                 "a probe found fanout this provider had missed with no later \
                  fanout to reveal it"
             );
@@ -901,7 +901,7 @@ impl Follower {
                 if skipped > 0 {
                     tracing::warn!(
                         name: "catch_up_probe_hub_skipped",
-                        hub,
+                        peer = hub,
                         skipped,
                         "the hub did not answer; its other rooms wait for the \
                          next probe"
@@ -914,7 +914,7 @@ impl Follower {
                 if skipped > 0 {
                     tracing::warn!(
                         name: "catch_up_probe_hub_skipped",
-                        hub,
+                        peer = hub,
                         skipped,
                         "the hub answered 503 to repeated catch-up requests; \
                          its other rooms wait for the next probe"

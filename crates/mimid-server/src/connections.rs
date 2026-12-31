@@ -462,7 +462,7 @@ impl Connections {
             .admission_refusals
             .add(1, &[opentelemetry::KeyValue::new("queue", why.name())]);
         tracing::debug!(
-            source = %source,
+            remote = %source,
             queue = why.name(),
             "refused by source address before authentication"
         );

@@ -197,9 +197,9 @@ async fn a_first_private_query_hop_by_hop() {
     assert_eq!(sent.field("msgid"), Some(msgid.as_str()));
     // Into the room just opened: the send names its record key, the
     // opening its URI.
-    let room_key = sent.field("room").expect("the send names its room");
+    let room_key = sent.field("room_id").expect("the send names its room");
     assert_eq!(
-        opened.field("room"),
+        opened.field("room_id"),
         Some(alice.store.state().rooms[room_key].uri.as_str())
     );
     let content = child(&timeline, &sent, "agent_send_content");

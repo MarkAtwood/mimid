@@ -161,7 +161,7 @@ pub(crate) fn note_non_user_uri(field: &'static str, identity: &[u8]) {
     }
     tracing::debug!(
         field,
-        domain = domain.as_str(),
+        peer = domain.as_str(),
         uri = text,
         "remote user URI is not mimi://<domain>/u/<id>; accepted (logged once per domain)"
     );
@@ -361,7 +361,7 @@ mod tests {
                 struct Domain(Option<String>);
                 impl tracing::field::Visit for Domain {
                     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-                        if field.name() == "domain" {
+                        if field.name() == "peer" {
                             self.0 = Some(value.to_owned());
                         }
                     }

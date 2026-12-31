@@ -1217,7 +1217,7 @@ impl KeyPackages {
             && let Err(retry_after_s) = limiter.take(from, target_user)
         {
             tracing::debug!(
-                from = %from,
+                peer = %from,
                 target_user,
                 retry_after_s,
                 "inbound keyMaterial rate limited"

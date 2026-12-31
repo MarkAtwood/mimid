@@ -808,7 +808,7 @@ impl<L: LocalDelivery> Fanout<L> {
                             if ended_here {
                                 tracing::error!(
                                     name: "fanout_worker_panicked",
-                                    %domain,
+                                    peer = %domain,
                                     error = ended.as_ref().err().map(|error| error as &dyn Error),
                                     retry_in_ms = STORE_RETRY_MS,
                                     "fanout worker panicked"
@@ -856,7 +856,7 @@ impl<L: LocalDelivery> Fanout<L> {
                         Arc::clone(passed),
                     ))
                     .id();
-                tracing::debug!(%domain, "fanout worker started");
+                tracing::debug!(peer = %domain, "fanout worker started");
                 workers.insert(domain, Worker { wake, task });
             }
         }
@@ -883,7 +883,7 @@ impl<L: LocalDelivery> Fanout<L> {
             tracing::warn!(
                 name: "fanout_queue_parked",
                 room_id = %row.room_id,
-                domain = %row.domain,
+                peer = %row.domain,
                 "fanout destination is not a configured peer; its queue is parked"
             );
         }
@@ -914,7 +914,7 @@ impl<L: LocalDelivery> Shared<L> {
                 Err(error) => {
                     tracing::error!(
                         name: "fanout_pass_failed",
-                        %domain,
+                        peer = %domain,
                         error = &error as &dyn Error,
                         retry_in_ms = STORE_RETRY_MS,
                         "fanout pass failed"
@@ -1080,7 +1080,7 @@ impl<L: LocalDelivery> Shared<L> {
             .get_mut(domain)
             .is_some_and(|health| health.end_check(now, result.is_ok()));
         tracing::debug!(
-            %domain,
+            peer = %domain,
             reachable = result.is_ok(),
             error = result.as_ref().err().map(|error| error as &dyn Error),
             "fanout checked a paused destination for being reachable"
@@ -1088,7 +1088,7 @@ impl<L: LocalDelivery> Shared<L> {
         if probe_now {
             tracing::info!(
                 name: "fanout_destination_reachable",
-                %domain,
+                peer = %domain,
                 "paused fanout destination is reachable again; its probe is sent now"
             );
             let heads = self.store.outbox_heads_to(domain).await?;
@@ -1169,7 +1169,7 @@ impl<L: LocalDelivery> Shared<L> {
         if was != Breaker::Closed {
             tracing::info!(
                 name: "fanout_destination_resumed",
-                %domain,
+                peer = %domain,
                 window = health.window.min(limit),
                 "fanout destination answered its probe; delivery to it resumes"
             );
@@ -1231,7 +1231,7 @@ impl<L: LocalDelivery> Shared<L> {
         skip_all,
         fields(
             room_id = %head.room_id,
-            domain = %head.domain,
+            peer = %head.domain,
             id = head.id,
             fanout_seq = head.fanout_seq,
             attempts = head.attempts,
@@ -1345,7 +1345,7 @@ impl<L: LocalDelivery> Shared<L> {
                 lock(&self.pins).remove(&key);
                 self.welcome_after_refused_commit(&key, rows).await;
                 self.answered(domain, true);
-                tracing::debug!(%room_id, %domain, id = head.id, rows = rows.len(), "fanout delivered");
+                tracing::debug!(%room_id, peer = %domain, id = head.id, rows = rows.len(), "fanout delivered");
                 Ok(Outcome::Delivered)
             }
             Err((error, _, true)) if rows.len() > 1 => {
@@ -1357,7 +1357,7 @@ impl<L: LocalDelivery> Shared<L> {
                     tracing::warn!(
                         name: "fanout_batch_refused",
                         %room_id,
-                        %domain,
+                        peer = %domain,
                         id = head.id,
                         rows = rows.len(),
                         error,
@@ -1400,7 +1400,7 @@ impl<L: LocalDelivery> Shared<L> {
                     tracing::warn!(
                         name: "fanout_delivery_refused",
                         %room_id,
-                        %domain,
+                        peer = %domain,
                         id = head.id,
                         attempts = head.attempts.saturating_add(1),
                         error,
@@ -1433,7 +1433,7 @@ impl<L: LocalDelivery> Shared<L> {
                 if let Some((opened, paused_ms)) = paused {
                     tracing::warn!(
                         name: "fanout_destination_paused",
-                        %domain,
+                        peer = %domain,
                         reason = opened.as_str(),
                         retry_in_ms = paused_ms,
                         "fanout destination keeps failing; nothing is sent to it until \
@@ -1459,7 +1459,7 @@ impl<L: LocalDelivery> Shared<L> {
                 tracing::warn!(
                     name: "fanout_delivery_failed",
                     %room_id,
-                    %domain,
+                    peer = %domain,
                     id = head.id,
                     rows = rows.len(),
                     attempts,
@@ -1500,7 +1500,7 @@ pub(crate) fn report_shed(room_id: &str, shed: &[crate::store::ShedFanout]) {
             tracing::warn!(
                 name: "fanout_outbox_full",
                 room_id,
-                domain = %fanout.domain,
+                peer = %fanout.domain,
                 fanout_seq = fanout.fanout_seq,
                 queued_rows = fanout.queued_rows,
                 queued_bytes = fanout.queued_bytes,
@@ -1523,7 +1523,7 @@ fn report_near_full(depth: &OutboxDepth, limits: OutboxLimits, now_ms: u64) {
     if let Some(suppressed) = Refusal::FanoutOutboxNearFull.count() {
         tracing::warn!(
             name: "fanout_outbox_near_full",
-            domain = %depth.domain,
+            peer = %depth.domain,
             queued_rows = depth.queued_rows,
             queued_bytes = depth.queued_bytes,
             oldest_age_ms = depth.oldest_enqueued_at.map(|at| now_ms.saturating_sub(at)),

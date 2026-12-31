@@ -916,7 +916,7 @@ pub async fn check(
             Ok(slot) => Some(slot),
             Err(refused) => {
                 tracing::debug!(
-                    source = %source,
+                    remote = %source,
                     retry_after_s = refused.retry_after_s,
                     status = StatusCode::TOO_MANY_REQUESTS.as_u16(),
                     "request refused before its body: its source has too many bodies being read"

@@ -365,7 +365,7 @@ async fn accept(listener: &TcpListener) -> (tokio::net::TcpStream, SocketAddr) {
                 let (stream, peer) = listener.accept().await?;
                 if let Err(error) = stream.set_nodelay(true) {
                     tracing::debug!(
-                        peer = %peer,
+                        remote = %peer,
                         error = &error as &dyn std::error::Error,
                         "TCP_NODELAY could not be set"
                     );
@@ -493,15 +493,15 @@ async fn serve_tls(
     };
     match accepted {
         Ok(Ok(stream)) => {
-            tracing::debug!(peer = %peer, "IRC connection over TLS");
+            tracing::debug!(remote = %peer, "IRC connection over TLS");
             run(routes, stream, peer, stop).await;
         }
         Ok(Err(error)) => tracing::debug!(
-            peer = %peer,
+            remote = %peer,
             error = &error as &dyn std::error::Error,
             "IRC TLS handshake failed"
         ),
-        Err(_) => tracing::debug!(peer = %peer, "IRC TLS handshake timed out"),
+        Err(_) => tracing::debug!(remote = %peer, "IRC TLS handshake timed out"),
     }
 }
 
@@ -787,7 +787,7 @@ impl IrcFrontEnd {
                         // the credential check before registration ends
                         // is what guards the account (decision
                         // mimid-1wgh.92).
-                        tracing::debug!(peer = %peer, "IRC connection");
+                        tracing::debug!(remote = %peer, "IRC connection");
                         connections.spawn(run(Arc::clone(&self.routes), stream, peer, stop.clone()));
                     }
                     // A connection ended: the pause, if any, ended with it.

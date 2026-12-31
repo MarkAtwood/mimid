@@ -244,7 +244,7 @@ where
             tracing::error!(
                 name: "agent_login_check_failed",
                 front_end,
-                peer = %peer,
+                remote = %peer,
                 mechanism,
                 error = &error as &dyn std::error::Error,
                 "the credential check failed"

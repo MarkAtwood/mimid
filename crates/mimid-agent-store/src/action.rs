@@ -1032,7 +1032,7 @@ impl Store {
         fields(
             user = %self.user,
             invited = invite.len(),
-            room = tracing::field::Empty
+            room_id = tracing::field::Empty
         )
     )]
     async fn host(
@@ -1043,7 +1043,7 @@ impl Store {
         invite: &[String],
     ) -> Result<(Room, Outcome), ActionError> {
         let uri = agent.host_room(options).await?;
-        tracing::Span::current().record("room", uri.as_str());
+        tracing::Span::current().record("room_id", uri.as_str());
         // The invite the agent queued, as its index in `invite`; none
         // after it is tried (bead mimid-hehk.65).
         let mut queued = None;
@@ -1400,7 +1400,7 @@ impl Store {
         skip_all,
         fields(
             user = %self.user,
-            room = tracing::field::Empty,
+            room_id = tracing::field::Empty,
             hosted = tracing::field::Empty
         )
     )]
@@ -1430,13 +1430,13 @@ impl Store {
         let found = self.direct_room(user);
         let found_room = found.and_then(|key| self.state().rooms.get(&key).cloned());
         if let Some(room) = found_room {
-            span.record("room", room.uri.as_str());
+            span.record("room_id", room.uri.as_str());
             span.record("hosted", false);
             let (room, outcome) = self.retry_pending_direct(&mut agent, room, user).await?;
             return Ok((room, false, outcome));
         }
         if let Some(room) = self.reveal_direct(&agent, user) {
-            span.record("room", room.uri.as_str());
+            span.record("room_id", room.uri.as_str());
             span.record("hosted", false);
             let (room, outcome) = self.retry_pending_direct(&mut agent, room, user).await?;
             return Ok((room, false, outcome));
@@ -1449,7 +1449,7 @@ impl Store {
                 std::slice::from_ref(&user.to_owned()),
             )
             .await?;
-        span.record("room", room.uri.as_str());
+        span.record("room_id", room.uri.as_str());
         span.record("hosted", true);
         Ok((room, true, outcome))
     }
@@ -2180,7 +2180,7 @@ impl Store {
         skip_all,
         fields(
             user = %self.user,
-            room = %room,
+            room_id = %room,
             files = files.len(),
             msgid = tracing::field::Empty
         )

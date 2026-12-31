@@ -433,7 +433,7 @@ impl Store {
         let due = *due;
         drop(state);
         tracing::debug!(
-            in_ms = due.saturating_sub(now_ms()),
+            due_in_ms = due.saturating_sub(now_ms()),
             "a new leaf in the self room; a snapshot is due"
         );
         self.want_sync();

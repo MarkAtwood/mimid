@@ -446,14 +446,14 @@ async fn connection(
                 accepted = tokio::time::timeout(HANDSHAKE_DEADLINE, acceptor.accept(stream)) => match accepted {
                     Ok(Ok(stream)) => stream,
                     Err(_elapsed) => {
-                        tracing::debug!(peer = %peer, "TLS handshake not finished in time");
+                        tracing::debug!(remote = %peer, "TLS handshake not finished in time");
                         return;
                     }
                     Ok(Err(error)) => {
                         // A peer's failed handshake is not this server's
                         // failure.
                         tracing::debug!(
-                            peer = %peer,
+                            remote = %peer,
                             error = &error as &dyn std::error::Error,
                             "TLS handshake failed"
                         );
@@ -558,7 +558,7 @@ async fn serve_http<I>(
             match tokio::time::timeout(REQUEST_DEADLINE, conn).await {
                 Ok(result) => result,
                 Err(_elapsed) => {
-                    tracing::debug!(peer = %peer, "connection not closed in time; dropped");
+                    tracing::debug!(remote = %peer, "connection not closed in time; dropped");
                     return;
                 }
             }
@@ -566,7 +566,7 @@ async fn serve_http<I>(
     };
     if let Err(error) = result {
         tracing::debug!(
-            peer = %peer,
+            remote = %peer,
             error = error.as_ref() as &dyn std::error::Error,
             "connection ended with an error"
         );

@@ -483,12 +483,12 @@ impl Unregistered {
     pub(crate) fn log_login(&mut self, login: &Login, mechanism: &str) {
         let first = self.lobby.credentials.first_use(login.id);
         if self.peer.ip().is_loopback() && !first {
-            tracing::debug!(peer = %self.peer, mechanism, credential = %login.name, "IRC login");
+            tracing::debug!(remote = %self.peer, mechanism, credential = %login.name, "IRC login");
         } else {
             tracing::info!(
                 name: "agent_login",
                 front_end = "irc",
-                peer = %self.peer,
+                remote = %self.peer,
                 mechanism,
                 credential = %login.name,
                 "IRC login"
@@ -531,7 +531,7 @@ impl Unregistered {
             tracing::warn!(
                 name: "agent_login_slowed",
                 front_end = "irc",
-                peer = %self.peer,
+                remote = %self.peer,
                 failures = failure.failures,
                 "failed logins from this source are now answered slowly"
             );
@@ -540,13 +540,13 @@ impl Unregistered {
             tracing::info!(
                 name: "agent_login_failed",
                 front_end = "irc",
-                peer = %self.peer,
+                remote = %self.peer,
                 mechanism,
                 reason,
                 "IRC login failed"
             );
         } else {
-            tracing::debug!(peer = %self.peer, mechanism, reason, "IRC login failed");
+            tracing::debug!(remote = %self.peer, mechanism, reason, "IRC login failed");
         }
         if !failure.delay.is_zero() {
             tokio::time::sleep(failure.delay).await;

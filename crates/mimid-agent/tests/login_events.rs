@@ -528,8 +528,8 @@ async fn a_network_jmap_login_is_at_info_once_and_a_cached_request_at_trace() {
                 && event_field(event, "credential") == Some("ev-net-away")
         })
         .expect("the second source's login");
-    let peer = event_field(event, "peer").unwrap_or_default();
-    assert!(peer.contains("127.0.0.2"), "{peer}");
+    let remote = event_field(event, "remote").unwrap_or_default();
+    assert!(remote.contains("127.0.0.2"), "{remote}");
     alice.stop().await;
 }
 
@@ -568,9 +568,9 @@ async fn a_slowed_source_logs_its_failure_count() {
         .iter()
         .find(|event| {
             event["event"] == "agent_login_slowed"
-                && event["fields"]["peer"]
+                && event["fields"]["remote"]
                     .as_str()
-                    .is_some_and(|peer| peer.contains("127.0.0.250"))
+                    .is_some_and(|remote| remote.contains("127.0.0.250"))
         })
         .unwrap_or_else(|| panic!("{events:?}"));
     assert_eq!(event["level"], "WARN");

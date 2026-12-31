@@ -116,7 +116,7 @@ impl RateLimiter {
                 tracing::info!(
                     name: "rate_limited",
                     method,
-                    retry_after,
+                    retry_after_s = retry_after,
                     suppressed,
                     "a call over the account's rate limit"
                 );

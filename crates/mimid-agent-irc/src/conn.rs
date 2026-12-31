@@ -1014,7 +1014,7 @@ pub(crate) async fn run<S>(
     // docs/design/frontend-auth.md §7.1: connections not logged in are
     // capped, and have LOGIN_WITHIN to log in.
     let Some(unauthenticated) = lobby.credentials.limiter().admit(peer.ip()) else {
-        tracing::debug!(peer = %peer, "IRC connection refused: too many not logged in");
+        tracing::debug!(remote = %peer, "IRC connection refused: too many not logged in");
         let _ = write
             .write_all(b"ERROR :Closing Link (too many connections)\r\n")
             .await;
@@ -1128,7 +1128,7 @@ pub(crate) async fn run<S>(
                 tracing::info!(
                     name: "agent_session_user_stopped",
                     front_end = "irc",
-                    peer = %session.peer,
+                    remote = %session.peer,
                     "an IRC connection closed: the operator stopped its user"
                 );
                 session.close("the operator stopped this user");
@@ -1151,7 +1151,7 @@ pub(crate) async fn run<S>(
                         name: "agent_session_revoked",
                         front_end = "irc",
                         credential = %login.name,
-                        peer = %session.peer,
+                        remote = %session.peer,
                         "an IRC connection closed: its credential was revoked"
                     );
                     session.close("credential revoked");

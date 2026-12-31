@@ -478,7 +478,7 @@ async fn the_hub_accepts_logs_the_shed_and_the_admin_view_shows_it() {
         .collect();
     assert_eq!(lines.len(), 1, "{lines:#?}");
     assert!(lines[0].contains(" WARN "), "{}", lines[0]);
-    assert!(lines[0].contains("domain=b.example"), "{}", lines[0]);
+    assert!(lines[0].contains("peer=b.example"), "{}", lines[0]);
     assert!(lines[0].contains("fanout_seq=2"), "{}", lines[0]);
     assert!(lines[0].contains(ROOM_ID), "{}", lines[0]);
 
@@ -666,7 +666,7 @@ async fn a_destination_nearing_its_cap_is_warned_of_once_per_crossing() {
     let line = &lines[0];
     assert!(line.contains(" WARN "), "{line}");
     for field in [
-        "domain=parked.example",
+        "peer=parked.example",
         "queued_rows=8",
         "queued_bytes=800",
         "oldest_age_ms=1000",

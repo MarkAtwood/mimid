@@ -1931,7 +1931,7 @@ impl Store {
         name = "store_received",
         skip_all,
         fields(
-            room = %received.room,
+            room_id = %received.room,
             msgid = tracing::field::Empty,
             sent_here = sent_here
         )

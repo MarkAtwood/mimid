@@ -137,7 +137,7 @@ async fn the_daemon_complains_about_a_certificate_near_expiry_and_past_it() {
     // The fields an operator acts on: which names, which `[tls] source`
     // to go and fix, and how long it has been.
     assert!(line.contains("names=127.0.0.1"), "{line}");
-    assert!(line.contains("source=\"files\""), "{line}");
+    assert!(line.contains("cert_source=\"files\""), "{line}");
     assert!(line.contains("days_left=-1"), "{line}");
     // §7.2 asks the certificate lines to carry not-after; RFC 3339, so
     // an operator can read it and a log pipeline can parse it.

@@ -204,7 +204,7 @@ async fn one_message_crosses_two_providers_hop_by_hop() {
     let handed = hop(
         &timeline,
         "fanout_attempt",
-        &[("room_id", room_id), ("domain", "b.example")],
+        &[("room_id", room_id), ("peer", "b.example")],
         submitted.opened,
     );
     let accepted = hop(

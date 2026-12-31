@@ -604,7 +604,7 @@ impl Tls {
                 tracing::info!(
                     name: "agent_certificate_reloaded",
                     names = %self.setting.names.join(","),
-                    source = self.setting.source.as_str(),
+                    cert_source = self.setting.source.as_str(),
                     not_after = %self
                         .certificates
                         .not_after()
@@ -729,7 +729,7 @@ impl Tls {
                     tracing::info!(
                         name: "agent_certificate_renewed",
                         names = %self.setting.names.join(","),
-                        source = self.setting.source.as_str(),
+                        cert_source = self.setting.source.as_str(),
                         not_after = %self
                             .certificates
                             .not_after()
@@ -767,7 +767,7 @@ impl Tls {
                         tracing::error!(
                             name: "agent_certificate_renewal_failed",
                             names = %names,
-                            source,
+                            cert_source = source,
                             error = &error as &dyn std::error::Error,
                             message
                         );
@@ -775,7 +775,7 @@ impl Tls {
                         tracing::warn!(
                             name: "agent_certificate_renewal_failed",
                             names = %names,
-                            source,
+                            cert_source = source,
                             error = &error as &dyn std::error::Error,
                             message
                         );
@@ -818,7 +818,7 @@ impl Tls {
             Expiry::Warn => tracing::warn!(
                 name: "agent_certificate_expiring",
                 names = %names,
-                source,
+                cert_source = source,
                 not_after = %not_after,
                 days_left,
                 "the TLS certificate expires soon; it should have been renewed by now"
@@ -826,7 +826,7 @@ impl Tls {
             Expiry::Error => tracing::error!(
                 name: "agent_certificate_expiring",
                 names = %names,
-                source,
+                cert_source = source,
                 not_after = %not_after,
                 days_left,
                 "the TLS certificate expires in days; clients will refuse it once it has"
@@ -834,7 +834,7 @@ impl Tls {
             Expiry::Expired => tracing::error!(
                 name: "agent_certificate_expired",
                 names = %names,
-                source,
+                cert_source = source,
                 not_after = %not_after,
                 days_left,
                 "the TLS certificate has expired and is still being served; clients will refuse it"

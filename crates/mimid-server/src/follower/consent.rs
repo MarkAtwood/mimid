@@ -450,7 +450,7 @@ impl Follower {
                 if !evicted.is_empty() {
                     tracing::info!(
                         name: "consent_requests_evicted",
-                        from = from.as_str(),
+                        peer = from.as_str(),
                         evicted = evicted.len(),
                         bound,
                         "a peer's oldest consent requests for a user evicted past its bound"
@@ -476,7 +476,7 @@ impl Follower {
             .await?;
         tracing::debug!(
             operation = ?entry.consent_operation,
-            from = from.as_str(),
+            peer = from.as_str(),
             "consent entry stored"
         );
         Ok(())

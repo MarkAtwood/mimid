@@ -373,7 +373,7 @@ fn check(
                 if !decision.accepted {
                     return refuse(room_id, "no frank_aad item, refused by the peer's posture");
                 }
-                tracing::debug!(room_id, %from, "submitMessage accepted unfranked by the peer's posture");
+                tracing::debug!(room_id, peer = %from, "submitMessage accepted unfranked by the peer's posture");
                 None
             }
             Err(reason) => return refuse(room_id, reason),

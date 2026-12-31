@@ -153,11 +153,11 @@ async fn accept_loop(
                     let _ = sender.send((stream, peer)).await;
                 }
                 Ok(Err(error)) => tracing::debug!(
-                    peer = %peer,
+                    remote = %peer,
                     error = &error as &dyn std::error::Error,
                     "an HTTPS TLS handshake failed"
                 ),
-                Err(_) => tracing::debug!(peer = %peer, "an HTTPS TLS handshake timed out"),
+                Err(_) => tracing::debug!(remote = %peer, "an HTTPS TLS handshake timed out"),
             }
         });
     }

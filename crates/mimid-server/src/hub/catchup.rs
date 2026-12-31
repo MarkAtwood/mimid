@@ -148,7 +148,7 @@ pub(super) async fn catch_up(
             tracing::info!(
                 name: "catch_up_out_of_window",
                 room_id,
-                %from,
+                peer = %from,
                 wanted,
                 oldest = room_oldest,
                 oldest_held,

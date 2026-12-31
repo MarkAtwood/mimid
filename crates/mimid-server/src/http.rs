@@ -793,7 +793,7 @@ async fn update_consent(
     skip_all,
     fields(
         endpoint = "identifierQuery",
-        domain = domain.as_str(),
+        target_domain = domain.as_str(),
         peer = tracing::field::Empty,
     )
 )]

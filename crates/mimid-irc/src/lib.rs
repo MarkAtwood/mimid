@@ -278,7 +278,7 @@ async fn connect(
                 tracing::info!(
                     name: "irc_program_instance_busy",
                     instance = %config.instance,
-                    wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                    retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
                     "the agent has a connection of this instance open; trying again"
                 );
                 tokio::time::sleep(wait).await;

@@ -196,7 +196,7 @@ where
                 Some(slot) => Some(Arc::new(ConnectionAdmission::new(slot))),
                 None => {
                     tracing::debug!(
-                        peer = %peer,
+                        remote = %peer,
                         "connection refused: too many connections have not logged in"
                     );
                     continue;
@@ -293,7 +293,7 @@ async fn connection<I>(
                     continue;
                 }
                 tracing::debug!(
-                    peer = %peer,
+                    remote = %peer,
                     "connection did not log in within {LOGIN_WITHIN:?}; closing"
                 );
                 break None;
@@ -309,14 +309,14 @@ async fn connection<I>(
             match tokio::time::timeout(REQUEST_DEADLINE, conn).await {
                 Ok(result) => result,
                 Err(_elapsed) => {
-                    tracing::debug!(peer = %peer, "connection not closed in time; dropped");
+                    tracing::debug!(remote = %peer, "connection not closed in time; dropped");
                     return;
                 }
             }
         }
     };
     if let Err(error) = result {
-        tracing::debug!(peer = %peer, error = %error, "connection ended with an error");
+        tracing::debug!(remote = %peer, error = %error, "connection ended with an error");
     }
 }
 

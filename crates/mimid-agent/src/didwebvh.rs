@@ -154,12 +154,12 @@ pub(crate) async fn apply_log(
         .await;
     match &applied {
         Ok(applied) if applied.unchanged => {
-            tracing::debug!(source = source.as_str(), "did:webvh log unchanged");
+            tracing::debug!(log_source = source.as_str(), "did:webvh log unchanged");
         }
         Ok(applied) => {
             tracing::info!(
                 name: "agent_did_webvh_log_applied",
-                source = source.as_str(),
+                log_source = source.as_str(),
                 version = applied.version,
                 committed = applied.committed.len(),
                 proposed = applied.proposed.len(),
@@ -170,7 +170,7 @@ pub(crate) async fn apply_log(
         }
         Err(error) => tracing::warn!(
             name: "agent_did_webvh_log_refused",
-            source = source.as_str(),
+            log_source = source.as_str(),
             error = error as &dyn std::error::Error,
             "a did:webvh log was refused"
         ),

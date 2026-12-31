@@ -1376,7 +1376,7 @@ pub(crate) async fn operator_guard(
     tracing::info!(
         name: "agent_login",
         front_end = "operator",
-        peer = peer.map(tracing::field::display),
+        remote = peer.map(tracing::field::display),
         mechanism = "bearer",
         credential = %operator.name,
         method = %request.method(),
@@ -1656,13 +1656,13 @@ fn login_succeeded(
         tracing::info!(
             name: "agent_login",
             front_end = "jmap",
-            peer,
+            remote = peer,
             mechanism,
             credential = %login.name,
             "JMAP login"
         );
     } else if local {
-        tracing::debug!(peer, mechanism, credential = %login.name, "JMAP login");
+        tracing::debug!(remote = peer, mechanism, credential = %login.name, "JMAP login");
     }
 }
 
@@ -1699,7 +1699,7 @@ async fn login_failed(
         tracing::warn!(
             name: "agent_login_slowed",
             front_end,
-            peer = %peer,
+            remote = %peer,
             failures = failure.failures,
             "failed logins from this source are now answered slowly"
         );
@@ -1708,13 +1708,13 @@ async fn login_failed(
         tracing::info!(
             name: "agent_login_failed",
             front_end,
-            peer = %peer,
+            remote = %peer,
             mechanism,
             reason,
             "HTTP login failed"
         );
     } else {
-        tracing::debug!(front_end, peer = %peer, mechanism, reason, "HTTP login failed");
+        tracing::debug!(front_end, remote = %peer, mechanism, reason, "HTTP login failed");
     }
     let delay = failure.delay.saturating_sub(already_waited);
     if !delay.is_zero() {

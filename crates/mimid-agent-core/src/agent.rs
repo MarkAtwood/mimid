@@ -4038,7 +4038,7 @@ impl Agent {
         level = "debug",
         name = "agent_host_room",
         skip_all,
-        fields(room = tracing::field::Empty)
+        fields(room_id = tracing::field::Empty)
     )]
     pub async fn host_room(&mut self, options: &HostOptions) -> Result<String, AgentError> {
         self.require_provider("making a room")?;
@@ -4316,7 +4316,7 @@ impl Agent {
         // and the entry; no answer leaves the entry, and the next sync
         // sends these same bytes again (bead mimid-hehk.269).
         self.send_create_room(&entry, false).await?;
-        tracing::Span::current().record("room", room.as_str());
+        tracing::Span::current().record("room_id", room.as_str());
         Ok(room)
     }
 
@@ -5365,7 +5365,7 @@ impl Agent {
         level = "debug",
         name = "agent_invite",
         skip_all,
-        fields(room = %room, user = %user)
+        fields(room_id = %room, user = %user)
     )]
     pub async fn invite(&mut self, room: &str, user: &str) -> Result<InviteOutcome, AgentError> {
         let (outcome, target) = self.invite_inner(room, user).await?;
@@ -6608,7 +6608,7 @@ impl Agent {
         level = "debug",
         name = "agent_join_open",
         skip_all,
-        fields(room = room)
+        fields(room_id = room)
     )]
     pub async fn join_open(&mut self, room: &str) -> Result<(), AgentError> {
         self.require_provider("joining a room")?;
@@ -6711,7 +6711,7 @@ impl Agent {
         level = "debug",
         name = "agent_rejoin_unplugged",
         skip_all,
-        fields(room = room)
+        fields(room_id = room)
     )]
     pub async fn rejoin_unplugged(&mut self, room: &str) -> Result<(), AgentError> {
         self.require_provider("rejoining a room")?;
@@ -6975,7 +6975,7 @@ impl Agent {
     /// [`AgentError::Refused`] or the provider's [`AgentError::Method`]
     /// if it is refused, the room then out of sync with no group;
     /// [`AgentError::UpdateQueued`] if its answer was lost.
-    #[tracing::instrument(level = "debug", name = "agent_resync", skip_all, fields(room = room))]
+    #[tracing::instrument(level = "debug", name = "agent_resync", skip_all, fields(room_id = room))]
     pub async fn resync(&mut self, room: &str) -> Result<(), AgentError> {
         self.require_provider("resyncing a room")?;
         if self.state.rooms.get(room).map(|r| r.status) != Some(RoomStatus::Active) {
@@ -8106,7 +8106,7 @@ impl Agent {
         level = "debug",
         name = "agent_send_content",
         skip_all,
-        fields(room = %room, silent = silent, msgid = tracing::field::Empty)
+        fields(room_id = %room, silent = silent, msgid = tracing::field::Empty)
     )]
     pub async fn send_content_with(
         &mut self,
@@ -12671,7 +12671,7 @@ impl Agent {
                         room_id = chat_room.as_deref(),
                         error = &error as &dyn std::error::Error,
                         failures,
-                        wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                        retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
                         "the ratchet tree of a Welcome could not be fetched; trying again later"
                     );
                     self.save_now().await?;
@@ -12833,7 +12833,7 @@ impl Agent {
         level = "debug",
         name = "agent_room_details",
         skip_all,
-        fields(room = room)
+        fields(room_id = room)
     )]
     pub async fn room_details(&mut self, room: &str) -> Result<RoomLookup, AgentError> {
         self.require_provider("looking a room up")?;

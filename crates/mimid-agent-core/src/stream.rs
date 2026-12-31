@@ -1594,7 +1594,7 @@ async fn keep(link: Arc<Link>) {
             });
             tracing::info!(
                 name: "agent_stream_lost",
-                retry_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
                 "the live stream's connection was lost; opening it again after a delay"
             );
             down = Some(current);
@@ -1954,7 +1954,7 @@ impl Stream {
             tracing::info!(
                 name: "agent_rate_limited",
                 method,
-                wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
                 "the server asked this agent to slow down; sending again after the wait"
             );
             tokio::time::sleep(wait).await;

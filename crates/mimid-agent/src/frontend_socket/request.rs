@@ -645,7 +645,7 @@ impl Ctx {
             tracing::debug!(
                 front_end = %self.front_end,
                 instance = %self.instance,
-                peer = %source,
+                remote = %source,
                 mechanism,
                 credential = %login.name,
                 "front-end user login checked at the agent"
@@ -655,7 +655,7 @@ impl Ctx {
                 name: "agent_login",
                 front_end = %self.front_end,
                 instance = %self.instance,
-                peer = %source,
+                remote = %source,
                 mechanism,
                 credential = %login.name,
                 "front-end user login checked at the agent"
@@ -680,7 +680,7 @@ impl Ctx {
             tracing::warn!(
                 name: "agent_login_slowed",
                 front_end = %self.front_end,
-                peer = %source,
+                remote = %source,
                 failures = failure.failures,
                 "failed logins from this source are now answered slowly"
             );
@@ -689,13 +689,13 @@ impl Ctx {
             tracing::info!(
                 name: "agent_login_failed",
                 front_end = %self.front_end,
-                peer = %source,
+                remote = %source,
                 mechanism,
                 reason,
                 "login through the front-end socket failed"
             );
         } else {
-            tracing::debug!(peer = %source, mechanism, reason, "login through the front-end socket failed");
+            tracing::debug!(remote = %source, mechanism, reason, "login through the front-end socket failed");
         }
         if !failure.delay.is_zero() {
             tokio::time::sleep(failure.delay).await;

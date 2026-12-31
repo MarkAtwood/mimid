@@ -163,7 +163,7 @@ pub(super) async fn report_abuse(
                 room_id,
                 reporting_user,
                 alleged_abuser,
-                from = from.as_str(),
+                peer = from.as_str(),
                 reason,
                 suppressed,
                 "abuse report refused: the reporter may not report"

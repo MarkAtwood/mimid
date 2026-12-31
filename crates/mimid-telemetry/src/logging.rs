@@ -32,6 +32,33 @@
 //! `<field>.sources` the messages of its source chain, as the text format
 //! shows them.
 //!
+//! # Field names
+//!
+//! One thing takes one key everywhere, so that a single filter finds it
+//! whichever crate wrote it, and spans and events share the taxonomy: an
+//! operator's filter must not change with which of the two produced the
+//! value (decision mimid-1wgh.398; beads mimid-hehk.211, mimid-hehk.356).
+//!
+//! | Key | What it holds |
+//! |---|---|
+//! | `peer` | A peer provider's domain, never an address. draft-ietf-mimi-protocol-07 says "peer providers", and the committed `peer_observation.peer` column already holds a domain. |
+//! | `target_domain` | The provider a request names, where that is not the provider at the other end of it. The `identifierQuery` and `requestConsent` spans carry both: the one asked about, and the one asking. |
+//! | `remote` | A socket address or IP. |
+//! | `room_id` | A room, in spans as well as events. |
+//! | `retry_after_s` | The seconds of an HTTP `Retry-After`, sent or received. |
+//! | `retry_in_ms` | A local backoff delay in milliseconds: a store retry, a circuit breaker, a reconnect. |
+//! | `due_in_ms` | Milliseconds until something falls due that nothing has failed at. |
+//! | `cert_source` | Where a TLS certificate came from (`local-ca`, `files`). |
+//! | `log_source` | Where a did:webvh log came from (`endpoint`, `log_file`). |
+//!
+//! `source` is not a field name. It had meant three things, and
+//! `<field>.sources` already holds an error's source chain, so a bare
+//! `source` beside it reads like part of that.
+//!
+//! Two keys that look like `peer` are not: `domain` in `server_listening`
+//! is this server's own domain, and `hub` in `message_sweep` is a count of
+//! rows in the hub's tables.
+//!
 //! [`log_layer`] builds the writing layer all three binaries install, in
 //! either format, together with the [`LogLevel`] that switches its filter
 //! to `debug` and back while the process runs (`mimid` and `mimid-agent`

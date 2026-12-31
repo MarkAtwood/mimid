@@ -107,9 +107,9 @@ impl Subscriber for Watch {
         let (field, list) = match event.metadata().name() {
             "rate_limited" => {
                 self.clock.release();
-                ("retry_after", &self.answers)
+                ("retry_after_s", &self.answers)
             }
-            "agent_rate_limited" => ("wait_ms", &self.waits),
+            "agent_rate_limited" => ("retry_in_ms", &self.waits),
             _ => return,
         };
         let mut number = Number(field, None);
