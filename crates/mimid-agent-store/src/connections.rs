@@ -79,13 +79,26 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// The name the refusal's line gives it.
+    /// Which front end it belongs to, for the refusal's `front_end`
+    /// field. Several kinds share one front end, which is why this and
+    /// [`Self::transport`] are two fields and not one: an operator
+    /// filtering `front_end="jmap"` must see the WebSocket and the
+    /// EventSource alike (bead mimid-hehk.211.1).
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub const fn front_end(self) -> &'static str {
         match self {
             Self::Irc => "irc",
-            Self::JmapWebSocket => "jmap-websocket",
-            Self::JmapEventSource => "jmap-eventsource",
+            Self::JmapWebSocket | Self::JmapEventSource => "jmap",
+        }
+    }
+
+    /// How it connected, for the refusal's `transport` field.
+    #[must_use]
+    pub const fn transport(self) -> &'static str {
+        match self {
+            Self::Irc => "irc",
+            Self::JmapWebSocket => "websocket",
+            Self::JmapEventSource => "eventsource",
         }
     }
 }
@@ -185,7 +198,8 @@ impl Connections {
             if let Some(suppressed) = Refusal::AgentConnectionCapReached.count() {
                 tracing::warn!(
                     name: "agent_connection_cap_reached",
-                    front_end = kind.as_str(),
+                    front_end = kind.front_end(),
+                    transport = kind.transport(),
                     user,
                     max = self.max,
                     suppressed,

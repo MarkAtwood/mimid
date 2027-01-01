@@ -1376,6 +1376,7 @@ pub(crate) async fn operator_guard(
     tracing::info!(
         name: "agent_login",
         front_end = "operator",
+        transport = "http",
         remote = peer.map(tracing::field::display),
         mechanism = "bearer",
         credential = %operator.name,
@@ -1656,6 +1657,7 @@ fn login_succeeded(
         tracing::info!(
             name: "agent_login",
             front_end = "jmap",
+            transport = "http",
             remote = peer,
             mechanism,
             credential = %login.name,
@@ -2402,7 +2404,8 @@ async fn get_websocket(
                 () = websocket(chat, credentials, state, revoked, socket) => {}
                 () = place.closed() => tracing::info!(
                     name: "agent_session_user_stopped",
-                    front_end = "jmap-websocket",
+                    front_end = "jmap",
+                    transport = "websocket",
                     "a JMAP WebSocket closed: the operator stopped its user"
                 ),
             }
@@ -2530,7 +2533,8 @@ async fn websocket(
         }
         tracing::info!(
             name: "agent_session_revoked",
-            front_end = "jmap-websocket",
+            front_end = "jmap",
+            transport = "websocket",
             credential_id = %id,
             "a JMAP WebSocket closed: its credential was revoked"
         );
@@ -2597,7 +2601,8 @@ async fn get_eventsource(
                 () = stream(endpoint, chat, params, sender, credential, opened) => {}
                 () = place.closed() => tracing::info!(
                     name: "agent_session_user_stopped",
-                    front_end = "jmap-eventsource",
+                    front_end = "jmap",
+                    transport = "eventsource",
                     "an EventSource stream closed: the operator stopped its user"
                 ),
             }
@@ -2728,6 +2733,7 @@ async fn stream(
                     tracing::info!(
                         name: "agent_session_revoked",
                         front_end = "jmap",
+                        transport = "eventsource",
                         credential = %id,
                         "an EventSource stream closed: its credential was revoked"
                     );

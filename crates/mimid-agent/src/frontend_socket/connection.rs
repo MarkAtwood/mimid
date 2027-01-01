@@ -637,11 +637,11 @@ fn admitted(shared: &Shared, peer: Peer, login: &Login, front_end: &str, instanc
     } else {
         tracing::info!(
             name: "agent_login",
-            front_end = peer.transport(),
+            transport = peer.transport(),
             remote = %peer.source(),
             mechanism = "hello",
             credential = %login.name,
-            front_end_name = %front_end,
+            front_end = %front_end,
             instance = %instance,
             "front-end connection admitted"
         );
@@ -657,7 +657,7 @@ async fn hello_failed(shared: &Shared, peer: Peer, reason: &'static str, name: O
     if failure.slowing_starts {
         tracing::warn!(
             name: "agent_login_slowed",
-            front_end = peer.transport(),
+            transport = peer.transport(),
             remote = %source,
             failures = failure.failures,
             "failed logins from this source are now answered slowly"
@@ -666,7 +666,7 @@ async fn hello_failed(shared: &Shared, peer: Peer, reason: &'static str, name: O
     if failure.first {
         tracing::info!(
             name: "agent_login_failed",
-            front_end = peer.transport(),
+            transport = peer.transport(),
             remote = %source,
             mechanism = "hello",
             reason,

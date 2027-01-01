@@ -349,7 +349,8 @@ async fn each_accepted_login_is_at_info_and_a_repeated_loopback_one_at_debug() {
                     "front-end connection admitted",
                     &[
                         ("credential", credential),
-                        ("front_end", transport_name),
+                        ("transport", transport_name),
+                        ("front_end", "events"),
                         ("mechanism", "hello"),
                     ],
                 )
