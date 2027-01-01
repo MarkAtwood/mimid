@@ -492,7 +492,31 @@ emls's sources on `main`, not against the beads' own close notes:
 
 No blocker remains in emls. `emls-pzqw.24` closed on 2026-12-27
 (emls `8b594ce`), and `emls-pzqw.20` is answered by a decision on
-mimid's side rather than by emls (§5b). What is left is mimid's own:
+mimid's side rather than by emls (§5b).
+
+**Re-verified 2026-12-31** against emls's sources again, at file and
+line, and against the published releases rather than `main`:
+`ExternalJoinParams::proposals` (`group/external.rs:262`, its doc
+naming `AppDataUpdate` and the §12.4.3.2 ordering),
+`CachedProposalMode::AllOrError` (`group/send.rs:330`, whose doc cites
+decision `mimid-1wgh.4.65` by name and states the cost: one bad cached
+proposal stops every commit in the epoch), `Group::forget_later_epochs`
+and `prepare_forget_later_epochs` (`group.rs:588`, `:601`, with
+`GroupState::forgotten` and `tests/forget_later_epochs.rs`), and
+`Received::OwnMessage` (`group.rs:284`, with
+`tests/own_message.rs:124 another_members_replay_is_still_refused`,
+which tells the echo from a replay rather than tolerating both).
+
+All four are in **emls 0.5.0**, checked at the `v0.5.0` and `v0.5.1`
+tags, and mimid already pins `=0.5.0`. Nothing here waits on a bump.
+
+Why it was checked a third time: on 2026-12-31 an agent took the gap
+list from epic `mimid-xhtb`'s design field, which still held the
+2026-12-17 summary, sent all five to the emls project as current
+requirements, and caused `emls-pzqw.20` to be reopened there after
+Mark had settled it on 2026-12-27. The epic's design field now opens
+with a header pointing here. This section was correct throughout; the
+pointer to it was what failed. What is left is mimid's own:
 `mimid-xhtb.10`, the echo-following work §5b costs, and `mimid-4ces`,
 fixing the component logic at group construction, which is what a
 `'static` `ComponentRules` requires.
