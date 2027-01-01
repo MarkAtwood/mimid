@@ -22,12 +22,12 @@ openmls.workspace = true
 # (Mark 2026-12-16): the gate and CI must build what a user of this
 # crate would get. One consumer, so the pin lives here and not in
 # [workspace.dependencies].
-emls = "=0.5.0"
+emls = "=0.5.2"
 # emls's codec, named directly for its `std` feature: `read` is where the
 # run-time byte budget lives, and emls does not turn that feature on
 # itself. Same exact version as the one `emls` depends on, or the Decode
 # and Encode bounds would be a different crate's traits.
-emls-codec = { version = "=0.5.0", features = ["std"] }
+emls-codec = { version = "=0.5.2", features = ["std"] }
 # emls's mls-extensions-11, for one type: `AppDataDictionary`, the §5
 # dictionary the leaf and GroupContext views read. Decoding it here
 # instead would make mimid its own oracle for the draft the differential
@@ -35,7 +35,7 @@ emls-codec = { version = "=0.5.0", features = ["std"] }
 # adds no crate to the build that `emls` did not already. The trait
 # mimid implements per group under decision mimid-1wgh.392,
 # `ComponentRules`, arrived in 0.4.0; 0.3.0 had no such trait.
-emls-extensions = "=0.5.0"
+emls-extensions = "=0.5.2"
 openmls_rust_crypto.workspace = true
 openmls_sqlite_storage.workspace = true
 openmls_traits.workspace = true
