@@ -42,7 +42,6 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::path::{Path, PathBuf};
 
 /// The files every publishable crate must package.
 const REQUIRED: &[&str] = &["LICENSE", "NOTICE", "README.md"];
@@ -50,15 +49,6 @@ const REQUIRED: &[&str] = &["LICENSE", "NOTICE", "README.md"];
 /// The two that must be the workspace root's own text, because they are
 /// the licence and the notice rather than anything crate-specific.
 const SHARED: &[&str] = &["LICENSE", "NOTICE"];
-
-/// The workspace root: two levels above this crate.
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("the crate is at crates/<name>")
-        .to_path_buf()
-}
 
 /// Whether `manifest` sets `publish = false`.
 fn exempt(manifest: &str) -> bool {
@@ -73,27 +63,16 @@ fn has_repository(manifest: &str) -> bool {
     manifest.lines().any(|line| line.starts_with("repository"))
 }
 
-/// Every crate directory under `crates/`, in name order.
-fn crates(root: &Path) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = fs::read_dir(root.join("crates"))
-        .expect("list crates")
-        .map(|entry| entry.expect("read crate entry").path())
-        .filter(|path| path.join("Cargo.toml").is_file())
-        .collect();
-    dirs.sort();
-    dirs
-}
-
 #[test]
 fn a_publishable_crate_packages_its_licence_notice_and_readme() {
-    let root = root();
+    let root = mimid_test_rules::workspace_root();
     let shared: Vec<String> = SHARED
         .iter()
         .map(|name| fs::read_to_string(root.join(name)).expect("the workspace root's own copy"))
         .collect();
     let mut wrong = String::new();
 
-    for dir in crates(&root) {
+    for dir in mimid_test_rules::member_crates() {
         let manifest = fs::read_to_string(dir.join("Cargo.toml")).expect("read the manifest");
         if exempt(&manifest) {
             continue;

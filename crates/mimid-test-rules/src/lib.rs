@@ -68,10 +68,162 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
+use std::fs;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 /// The comment that allows a sleep: on the call's own line, followed by
 /// a reason that is not empty.
+/// The workspace root: the nearest ancestor whose `Cargo.toml` declares
+/// a `[workspace]`.
+///
+/// # Panics
+///
+/// If no ancestor of this crate declares one.
+#[must_use]
+pub fn workspace_root() -> PathBuf {
+    for dir in Path::new(env!("CARGO_MANIFEST_DIR")).ancestors() {
+        let manifest = dir.join("Cargo.toml");
+        if let Ok(text) = fs::read_to_string(&manifest)
+            && text.lines().any(|line| line.trim_end() == "[workspace]")
+        {
+            return dir.to_path_buf();
+        }
+    }
+    panic!("no ancestor of this crate declares a [workspace]");
+}
+
+/// Every crate the workspace builds, by directory, in path order.
+///
+/// Every rule in this crate is checked over these. Walking `crates/`
+/// instead would describe the tree rather than ask what the workspace
+/// means: it is right only while `members` is `["crates/*"]`, and the
+/// day a member is added anywhere else each rule would skip it in
+/// silence -- a crate published with no `NOTICE`, a fixture with no
+/// hash, a `sleep` with no marker, and a green run either way. Found on
+/// 2026-12-31, after the emls repository found the same coincidence in
+/// its own licence gate; there a silent skip would have been the second
+/// time crates shipped without the notice Apache-2.0 §4(d) requires.
+/// Bead mimid-hehk.357.
+///
+/// A pattern this cannot resolve is a panic, never a skip, which is the
+/// whole point: the failure has to be louder than the bug it replaced.
+///
+/// # Panics
+///
+/// If the root manifest has no `members` key, if it has an `exclude`
+/// key (which this does not apply, and ignoring it would check a crate
+/// the workspace does not build), if a member pattern is neither a
+/// literal path nor one ending in `/*`, or if a literal member names no
+/// crate.
+#[must_use]
+pub fn member_crates() -> Vec<PathBuf> {
+    let root = workspace_root();
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).expect("read the root manifest");
+    assert!(
+        !in_workspace_section(&manifest, "exclude"),
+        "the workspace has an `exclude` key, which `member_crates` does not apply: \
+         teach it to, or the rules in this crate will check a crate the workspace \
+         does not build"
+    );
+    let mut dirs = Vec::new();
+    for pattern in members_of(&manifest) {
+        if let Some(parent) = pattern.strip_suffix("/*") {
+            assert!(
+                !parent.contains('*'),
+                "member pattern {pattern:?} has a wildcard this cannot resolve"
+            );
+            let here = root.join(parent);
+            let entries =
+                fs::read_dir(&here).unwrap_or_else(|e| panic!("list {}: {e}", here.display()));
+            for entry in entries {
+                let path = entry.expect("read a directory entry").path();
+                if path.join("Cargo.toml").is_file() {
+                    dirs.push(path);
+                }
+            }
+        } else {
+            assert!(
+                !pattern.contains(['*', '?', '[']),
+                "member pattern {pattern:?} is neither a literal path nor `<dir>/*`"
+            );
+            let path = root.join(&pattern);
+            assert!(
+                path.join("Cargo.toml").is_file(),
+                "member {pattern:?} has no Cargo.toml"
+            );
+            dirs.push(path);
+        }
+    }
+    assert!(!dirs.is_empty(), "the workspace builds no crate");
+    dirs.sort();
+    dirs
+}
+
+/// Whether `key` is set at the top level of the manifest's
+/// `[workspace]` table.
+fn in_workspace_section(manifest: &str, key: &str) -> bool {
+    let mut inside = false;
+    for line in manifest.lines().map(str::trim_end) {
+        if line.starts_with('[') {
+            inside = line == "[workspace]";
+            continue;
+        }
+        if inside && line.trim_start().starts_with(key) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The `members` patterns of the manifest's `[workspace]` table, which
+/// may be written on one line or several.
+///
+/// # Panics
+///
+/// If there is no `members` key, or its array is never closed.
+fn members_of(manifest: &str) -> Vec<String> {
+    let mut inside = false;
+    let mut collecting = String::new();
+    let mut found = false;
+    for line in manifest.lines().map(str::trim_end) {
+        if !found && line.starts_with('[') {
+            inside = line == "[workspace]";
+            continue;
+        }
+        if !found && inside && line.trim_start().starts_with("members") {
+            found = true;
+        }
+        if found {
+            collecting.push_str(line);
+            if line.contains(']') {
+                break;
+            }
+            collecting.push(' ');
+        }
+    }
+    assert!(found, "the root manifest has no [workspace] members key");
+    assert!(
+        collecting.contains(']'),
+        "the [workspace] members array is never closed"
+    );
+    let open = collecting.find('[').expect("the array opens");
+    let close = collecting.rfind(']').expect("the array closes");
+    let mut patterns = Vec::new();
+    let mut rest = &collecting[open + 1..close];
+    while let Some(start) = rest.find('"') {
+        let after = &rest[start + 1..];
+        let end = after.find('"').expect("a member string is never closed");
+        patterns.push(after[..end].to_owned());
+        rest = &after[end + 1..];
+    }
+    assert!(
+        !patterns.is_empty(),
+        "the [workspace] members array is empty"
+    );
+    patterns
+}
+
 pub const MARKER: &str = "// clock is the event:";
 
 /// The functions whose call is a sleep: `std::thread::sleep`,

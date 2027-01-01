@@ -12,19 +12,10 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::OnceLock;
 
 use mimid_test_rules::{MARKER, NAMED_DEBUG_SWEEPS, module_file, scan, test_file_name};
-
-/// The workspace root: two levels above this crate.
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("the crate is at crates/<name>")
-        .to_path_buf()
-}
 
 /// Every `.rs` file under `dir`, recursively, relative to `root`, with
 /// `/` separators.
@@ -61,7 +52,7 @@ struct Report {
 /// The one scan both tests read.
 fn report() -> &'static Report {
     static REPORT: OnceLock<Report> = OnceLock::new();
-    REPORT.get_or_init(|| check(&root()))
+    REPORT.get_or_init(|| check(&mimid_test_rules::workspace_root()))
 }
 
 /// Scans the workspace once, as `sleep_test` always did: whole files of
@@ -69,12 +60,8 @@ fn report() -> &'static Report {
 /// collected from `src/`, then dropped for any file found to be test
 /// code as a whole (a test module of a test file is one too).
 fn check(root: &Path) -> Report {
-    let mut crates: Vec<PathBuf> = std::fs::read_dir(root.join("crates"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.join("Cargo.toml").is_file())
-        .collect();
-    crates.sort();
+    // Already in path order, from the workspace's own members.
+    let crates = mimid_test_rules::member_crates();
     assert!(
         crates.len() > 10,
         "found {} crates under {root:?}",
@@ -157,6 +144,18 @@ fn check(root: &Path) -> Report {
         files_scanned += 1;
         let source = read(&file);
         let scanned = scan(&source, true);
+        // Whole-file test code is where nearly all test code is, and
+        // until 2026-12-31 its sleeps were scanned and then dropped:
+        // only the `src` loop above collected them, so the rule held
+        // for a test item inside `src/` and not for anything under a
+        // crate's `tests/`. Found by adding an unmarked sleep to a
+        // crate the enumeration had just started reaching, and getting
+        // a green run (bead mimid-hehk.357).
+        for unmarked in &scanned.unmarked {
+            report
+                .sleeps
+                .push(format!("{file}:{}: {}", unmarked.line, unmarked.text));
+        }
         note_modules(&file, &scanned, &mut whole);
     }
     for (file, finding) in src_events {

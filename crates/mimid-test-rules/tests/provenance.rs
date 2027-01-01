@@ -34,15 +34,6 @@ struct Row {
     name: String,
 }
 
-/// The workspace root: two levels above this crate.
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("the crate is at crates/<name>")
-        .to_path_buf()
-}
-
 /// Every file under `dir`, recursively.
 fn files_under(dir: &Path, into: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -58,14 +49,12 @@ fn files_under(dir: &Path, into: &mut Vec<PathBuf>) {
     }
 }
 
-/// Every crate's `tests/fixtures`, `tests/oracle` and `tests/vectors`.
-fn record_roots(root: &Path) -> Vec<PathBuf> {
+/// Every crate's `tests/fixtures`, `tests/oracle` and `tests/vectors`,
+/// over the crates the workspace builds
+/// ([`mimid_test_rules::member_crates`]).
+fn record_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    for krate in fs::read_dir(root.join("crates")).expect("list crates") {
-        let krate = krate.expect("read crate entry").path();
-        if !krate.join("Cargo.toml").is_file() {
-            continue;
-        }
+    for krate in mimid_test_rules::member_crates() {
         for dir in RECORD_DIRS {
             let path = krate.join("tests").join(dir);
             if path.is_dir() {
@@ -135,8 +124,8 @@ fn shown(root: &Path, path: &Path) -> String {
 
 #[test]
 fn every_fixture_file_has_a_current_provenance_record() {
-    let root = root();
-    let roots = record_roots(&root);
+    let root = mimid_test_rules::workspace_root();
+    let roots = record_roots();
     assert!(roots.len() > 10, "found only {} record roots", roots.len());
 
     let mut all = Vec::new();
@@ -158,7 +147,9 @@ fn every_fixture_file_has_a_current_provenance_record() {
     );
 
     let mut provenance = Vec::new();
-    files_under(&root.join("crates"), &mut provenance);
+    for krate in mimid_test_rules::member_crates() {
+        files_under(&krate, &mut provenance);
+    }
     provenance.retain(|path| path.file_name().is_some_and(|name| name == "PROVENANCE"));
     provenance.sort();
 
