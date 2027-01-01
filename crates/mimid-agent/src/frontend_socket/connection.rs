@@ -631,6 +631,7 @@ fn admitted(shared: &Shared, peer: Peer, login: &Login, front_end: &str, instanc
             transport = peer.transport(),
             front_end = %front_end,
             instance = %instance,
+            remote = %peer.source(),
             credential = %login.name,
             "front-end connection admitted"
         );
@@ -675,6 +676,7 @@ async fn hello_failed(shared: &Shared, peer: Peer, reason: &'static str, name: O
     } else {
         tracing::debug!(
             transport = peer.transport(),
+            remote = %source,
             reason,
             "a front end's hello credential failed"
         );
@@ -968,7 +970,7 @@ async fn serve(
             changed = revocations.changed() => {
                 if changed.is_err() || !ctx.check_revocations().await {
                     tracing::info!(
-                        name: "frontend_socket_credential_revoked",
+                        name: "agent_session_revoked",
                         front_end = %ctx.front_end,
                         instance = %ctx.instance,
                         credential = %ctx.login.name,

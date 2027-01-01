@@ -494,7 +494,7 @@ async fn serve_tls(
     match accepted {
         Ok(Ok(stream)) => {
             tracing::debug!(remote = %peer, "IRC connection over TLS");
-            run(routes, stream, peer, stop).await;
+            run(routes, stream, peer, "tls", stop).await;
         }
         Ok(Err(error)) => tracing::debug!(
             remote = %peer,
@@ -788,7 +788,13 @@ impl IrcFrontEnd {
                         // is what guards the account (decision
                         // mimid-1wgh.92).
                         tracing::debug!(remote = %peer, "IRC connection");
-                        connections.spawn(run(Arc::clone(&self.routes), stream, peer, stop.clone()));
+                        connections.spawn(run(
+                            Arc::clone(&self.routes),
+                            stream,
+                            peer,
+                            "tcp",
+                            stop.clone(),
+                        ));
                     }
                     // A connection ended: the pause, if any, ended with it.
                     None => {}
@@ -1391,7 +1397,7 @@ mod tests {
             let (stop, stopped) = watch::channel(false);
             let mut connections = JoinSet::new();
             let peer = "127.0.0.1:6697".parse().unwrap();
-            connections.spawn(crate::conn::run(routes, server, peer, stopped));
+            connections.spawn(crate::conn::run(routes, server, peer, "tcp", stopped));
             let mut client = BufReader::new(client);
             client.write_all(b"CAP LS 302\r\n").await.unwrap();
             client.flush().await.unwrap();

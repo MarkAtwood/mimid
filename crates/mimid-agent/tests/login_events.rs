@@ -183,6 +183,7 @@ async fn each_accepted_login_is_at_info_and_a_repeated_loopback_one_at_debug() {
         &format!(
             "allowed_origins = [\"https://fe.example\"]\n\
              [irc]\nlisten = \"127.0.0.1:0\"\n\
+             listen_tls = \"127.0.0.1:0\"\n\
              [frontend]\nenabled = true\nlisten = \"127.0.0.1:0\"\n\
              listen_tls = \"127.0.0.1:0\"\nwebsocket = \"127.0.0.1:0\"\n\
              [tls]\nsource = \"files\"\nnames = [\"localhost\"]\n\
@@ -282,6 +283,36 @@ async fn each_accepted_login_is_at_info_and_a_repeated_loopback_one_at_debug() {
         ),
         (1, 1),
         "the second loopback IRC login is at DEBUG"
+    );
+    // The same credential over TLS, on the same daemon: both IRC
+    // transports are up at once, so the two assertions below cannot
+    // both hold for any constant. The value has to come from the
+    // accept site, which is the only place that knows which branch
+    // took the connection (bead mimid-hehk.211.1).
+    let (mut over_tls, _) = Irc::register_tls(
+        alice.irc_tls.unwrap(),
+        "localhost",
+        &passwords["ev-irc"],
+        "alice",
+        &[],
+    )
+    .await;
+    over_tls.send("QUIT").await;
+    assert_eq!(
+        capture.logins(
+            "IRC login",
+            &[("credential", "ev-irc"), ("transport", "tcp")]
+        ),
+        (1, 1),
+        "the plain IRC listener logs transport=tcp at both levels"
+    );
+    assert_eq!(
+        capture.logins(
+            "IRC login",
+            &[("credential", "ev-irc"), ("transport", "tls")]
+        ),
+        (0, 1),
+        "the TLS IRC listener logs transport=tls, at DEBUG: loopback and          not this credential's first login"
     );
 
     // The front-end protocol: each transport twice with its own

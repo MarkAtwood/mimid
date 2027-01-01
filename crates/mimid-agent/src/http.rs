@@ -1664,7 +1664,14 @@ fn login_succeeded(
             "JMAP login"
         );
     } else if local {
-        tracing::debug!(remote = peer, mechanism, credential = %login.name, "JMAP login");
+        tracing::debug!(
+            front_end = "jmap",
+            transport = "http",
+            remote = peer,
+            mechanism,
+            credential = %login.name,
+            "JMAP login"
+        );
     }
 }
 

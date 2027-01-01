@@ -201,6 +201,9 @@ pub(crate) struct Registration {
     pub(crate) client_nick: Option<String>,
     /// Its place under the user's connection cap (bead mimid-vc8m.10).
     pub(crate) place: Option<mimid_agent_store::connections::ConnectionGuard>,
+    /// How the client reached the listener, carried from the accept
+    /// site (bead mimid-hehk.211.1).
+    pub(crate) transport: &'static str,
 }
 
 /// The last `PASS` before registration ends (bead mimid-hehk.162): its
@@ -234,6 +237,10 @@ pub(crate) struct Unregistered {
     /// until registration ends; `None` before any.
     user: Option<Arc<Shared>>,
     peer: SocketAddr,
+    /// How the client reached this listener: `"tls"` or `"tcp"`. The
+    /// accept site is the only place that knows, so it is carried from
+    /// there rather than guessed here (bead mimid-hehk.211.1).
+    transport: &'static str,
     /// What is to be written after this turn.
     out: Vec<u8>,
     caps: Caps,
@@ -326,6 +333,7 @@ impl Unregistered {
     pub(crate) fn new(
         routes: Arc<Routes>,
         peer: SocketAddr,
+        transport: &'static str,
         unauthenticated: mimid_agent_store::credentials::limits::Unauthenticated,
     ) -> Self {
         let lobby = Arc::clone(routes.lobby());
@@ -334,6 +342,7 @@ impl Unregistered {
             lobby,
             user: None,
             peer,
+            transport,
             out: Vec::new(),
             caps: Caps::default(),
             cap_negotiating: false,
@@ -483,11 +492,19 @@ impl Unregistered {
     pub(crate) fn log_login(&mut self, login: &Login, mechanism: &str) {
         let first = self.lobby.credentials.first_use(login.id);
         if self.peer.ip().is_loopback() && !first {
-            tracing::debug!(remote = %self.peer, mechanism, credential = %login.name, "IRC login");
+            tracing::debug!(
+                front_end = "irc",
+                transport = self.transport,
+                remote = %self.peer,
+                mechanism,
+                credential = %login.name,
+                "IRC login"
+            );
         } else {
             tracing::info!(
                 name: "agent_login",
                 front_end = "irc",
+                transport = self.transport,
                 remote = %self.peer,
                 mechanism,
                 credential = %login.name,
@@ -531,6 +548,7 @@ impl Unregistered {
             tracing::warn!(
                 name: "agent_login_slowed",
                 front_end = "irc",
+                transport = self.transport,
                 remote = %self.peer,
                 failures = failure.failures,
                 "failed logins from this source are now answered slowly"
@@ -540,13 +558,21 @@ impl Unregistered {
             tracing::info!(
                 name: "agent_login_failed",
                 front_end = "irc",
+                transport = self.transport,
                 remote = %self.peer,
                 mechanism,
                 reason,
                 "IRC login failed"
             );
         } else {
-            tracing::debug!(remote = %self.peer, mechanism, reason, "IRC login failed");
+            tracing::debug!(
+                front_end = "irc",
+                transport = self.transport,
+                remote = %self.peer,
+                mechanism,
+                reason,
+                "IRC login failed"
+            );
         }
         if !failure.delay.is_zero() {
             tokio::time::sleep(failure.delay).await;
@@ -735,6 +761,7 @@ impl Unregistered {
         };
         self.unauthenticated = None;
         self.registration = Some(Registration {
+            transport: self.transport,
             shared,
             login,
             caps: self.caps,
@@ -1186,7 +1213,7 @@ mod tests {
         let lobby = Arc::new(Lobby::new(&options(), Arc::clone(auth) as _, None));
         let routes = Arc::new(Routes::new(lobby, Vec::new()));
         let place = auth.limiter.admit(peer().ip()).unwrap();
-        Unregistered::new(routes, peer(), place)
+        Unregistered::new(routes, peer(), "tcp", place)
     }
 
     /// A line to an unregistered connection, as `conn::run` hands it
@@ -1216,7 +1243,7 @@ mod tests {
         let routes = Arc::new(Routes::new(lobby, Vec::new()));
         let (client, server) = tokio::io::duplex(4096);
         let (_stop, stopped) = tokio::sync::watch::channel(false);
-        let task = tokio::spawn(crate::conn::run(routes, server, peer(), stopped));
+        let task = tokio::spawn(crate::conn::run(routes, server, peer(), "tcp", stopped));
         let mut client = client;
         client.write_all(input).await.unwrap();
         client.flush().await.unwrap();
@@ -1360,7 +1387,7 @@ mod tests {
                 ));
                 let routes = Arc::new(Routes::new(lobby, Vec::new()));
                 let place = down_auth.limiter.admit(peer().ip()).unwrap();
-                let mut pre = Unregistered::new(routes, peer(), place);
+                let mut pre = Unregistered::new(routes, peer(), "tcp", place);
                 line(&mut pre, "PASS victim.guess").await;
                 line(&mut pre, "NICK visitor").await;
                 line(&mut pre, "USER visitor 0 * :a visitor").await;
@@ -1388,7 +1415,7 @@ mod tests {
                 let lobby = Arc::new(Lobby::new(&options(), Arc::clone(&up_auth) as _, None));
                 let routes = Arc::new(Routes::new(lobby, Vec::new()));
                 let place = up_auth.limiter.admit(peer().ip()).unwrap();
-                let mut pre = Unregistered::new(routes, peer(), place);
+                let mut pre = Unregistered::new(routes, peer(), "tcp", place);
                 line(&mut pre, "PASS victim.guess").await;
                 line(&mut pre, "NICK visitor").await;
                 line(&mut pre, "USER visitor 0 * :a visitor").await;
@@ -1420,7 +1447,7 @@ mod tests {
                 ));
                 let routes = Arc::new(Routes::new(lobby, Vec::new()));
                 let place = down_auth.limiter.admit(peer().ip()).unwrap();
-                let mut pre = Unregistered::new(routes, peer(), place);
+                let mut pre = Unregistered::new(routes, peer(), "tcp", place);
                 line(&mut pre, "AUTHENTICATE PLAIN").await;
                 use base64::Engine;
                 let payload = base64::engine::general_purpose::STANDARD.encode(b"\0victim\0guess");

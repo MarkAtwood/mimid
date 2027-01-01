@@ -695,7 +695,13 @@ impl Ctx {
                 "login through the front-end socket failed"
             );
         } else {
-            tracing::debug!(remote = %source, mechanism, reason, "login through the front-end socket failed");
+            tracing::debug!(
+                front_end = %self.front_end,
+                remote = %source,
+                mechanism,
+                reason,
+                "login through the front-end socket failed"
+            );
         }
         if !failure.delay.is_zero() {
             tokio::time::sleep(failure.delay).await;

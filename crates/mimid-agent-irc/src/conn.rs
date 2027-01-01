@@ -582,6 +582,9 @@ pub(crate) struct Session {
     /// The user's, chosen by the login ([`crate::lobby::Routes::route`]).
     pub(crate) shared: Arc<Shared>,
     pub(crate) peer: SocketAddr,
+    /// How the client reached the listener, carried from the accept
+    /// site (bead mimid-hehk.211.1).
+    pub(crate) transport: &'static str,
     /// What is to be written after this turn.
     out: Vec<u8>,
     pub(crate) caps: Caps,
@@ -689,10 +692,12 @@ impl Session {
             caps,
             client_nick: _,
             place,
+            transport,
         } = registration;
         Self {
             shared,
             peer,
+            transport,
             out: Vec::new(),
             caps,
             login,
@@ -1001,6 +1006,7 @@ pub(crate) async fn run<S>(
     routes: Arc<crate::lobby::Routes>,
     stream: S,
     peer: SocketAddr,
+    transport: &'static str,
     mut stop: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -1021,7 +1027,7 @@ pub(crate) async fn run<S>(
         shut_down(&mut write, (), reader).await;
         return;
     };
-    let mut pre = crate::register::Unregistered::new(routes, peer, unauthenticated);
+    let mut pre = crate::register::Unregistered::new(routes, peer, transport, unauthenticated);
     // docs/design/frontend-auth.md §3.7: a connection closes once the
     // credential it logged in with is revoked. Followed from the start,
     // so a revocation while the connection registers is not missed.
@@ -1128,6 +1134,7 @@ pub(crate) async fn run<S>(
                 tracing::info!(
                     name: "agent_session_user_stopped",
                     front_end = "irc",
+                    transport = session.transport,
                     remote = %session.peer,
                     "an IRC connection closed: the operator stopped its user"
                 );
@@ -1150,6 +1157,7 @@ pub(crate) async fn run<S>(
                     tracing::info!(
                         name: "agent_session_revoked",
                         front_end = "irc",
+                    transport = session.transport,
                         credential = %login.name,
                         remote = %session.peer,
                         "an IRC connection closed: its credential was revoked"
@@ -1421,7 +1429,7 @@ mod tests {
             let (mut client, server) = tokio::io::duplex(4096);
             let (_stop, stopped) = tokio::sync::watch::channel(false);
             let peer = "127.0.0.1:6697".parse().unwrap();
-            let task = tokio::spawn(super::run(routes, server, peer, stopped));
+            let task = tokio::spawn(super::run(routes, server, peer, "tcp", stopped));
             tokio::task::yield_now().await;
             tokio::time::advance(Duration::from_secs(30) - Duration::from_millis(1)).await;
             tokio::task::yield_now().await;
@@ -1505,7 +1513,7 @@ mod tests {
             let client = client.unwrap();
             let (_stop, stopped) = tokio::sync::watch::channel(false);
             let peer = "127.0.0.1:6697".parse().unwrap();
-            let task = tokio::spawn(super::run(routes, server, peer, stopped));
+            let task = tokio::spawn(super::run(routes, server, peer, "tcp", stopped));
             let mut client = BufReader::new(client);
             client.write_all(b"CAP LS 302\r\n").await.unwrap();
             client.flush().await.unwrap();
@@ -1551,7 +1559,7 @@ mod tests {
             let (client, server) = tokio::io::duplex(4096);
             let (server, started) = BlockedShutdown::new(server);
             let (_stop, stopped) = tokio::sync::watch::channel(false);
-            let task = tokio::spawn(super::run(routes, server, peer, stopped));
+            let task = tokio::spawn(super::run(routes, server, peer, "tcp", stopped));
             let _client = client;
             tokio::time::timeout(Duration::from_secs(1), started.notified())
                 .await
@@ -1600,7 +1608,7 @@ mod tests {
             // Stopping ends the lobby loop before registration.
             let (stop, stopped) = tokio::sync::watch::channel(true);
             let peer = "127.0.0.1:6697".parse().unwrap();
-            let task = tokio::spawn(super::run(routes, server, peer, stopped));
+            let task = tokio::spawn(super::run(routes, server, peer, "tcp", stopped));
             let _client = client;
             tokio::time::timeout(Duration::from_secs(1), started.notified())
                 .await
@@ -1653,7 +1661,7 @@ mod tests {
             let client = client.unwrap();
             let (_stop, stopped) = tokio::sync::watch::channel(false);
             let peer = "127.0.0.1:6697".parse().unwrap();
-            let task = tokio::spawn(super::run(routes, server, peer, stopped));
+            let task = tokio::spawn(super::run(routes, server, peer, "tcp", stopped));
             let mut client = BufReader::new(client);
             client.write_all(b"QUIT\r\n").await.unwrap();
             client.flush().await.unwrap();
@@ -1760,7 +1768,7 @@ mod tests {
             let (server, client) = tokio::join!(server, client);
             let (_stop, stop) = tokio::sync::watch::channel(false);
             let peer = "127.0.0.1:6697".parse().unwrap();
-            tokio::spawn(super::run(routes, server, peer, stop));
+            tokio::spawn(super::run(routes, server, peer, "tcp", stop));
 
             let mut client = BufReader::new(client.unwrap());
             client.write_all(b"CAP LS 302\r\n").await.unwrap();

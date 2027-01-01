@@ -291,7 +291,27 @@ impl Irc {
         nick: &str,
         caps: &[&str],
     ) -> (Self, Vec<Msg>) {
-        let mut irc = Self::connect(addr).await;
+        Self::register_on(Self::connect(addr).await, token, nick, caps).await
+    }
+
+    /// [`Self::register`] over TLS, for a test that needs the same
+    /// client on the TLS listener.
+    pub async fn register_tls(
+        addr: SocketAddr,
+        name: &str,
+        token: &str,
+        nick: &str,
+        caps: &[&str],
+    ) -> (Self, Vec<Msg>) {
+        Self::register_on(Self::connect_tls(addr, name).await, token, nick, caps).await
+    }
+
+    async fn register_on(
+        mut irc: Self,
+        token: &str,
+        nick: &str,
+        caps: &[&str],
+    ) -> (Self, Vec<Msg>) {
         irc.send("CAP LS 302").await;
         irc.send(&format!("PASS {token}")).await;
         irc.send(&format!("NICK {nick}")).await;
