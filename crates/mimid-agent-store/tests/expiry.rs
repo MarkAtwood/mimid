@@ -733,17 +733,20 @@ async fn read_rules_delete_the_receivers_copy_only() {
     assert_eq!(pair.bob.next_expiry(), None, "nothing read yet");
 
     // The sender's own copy has no read rule here.
-    assert!(!pair.alice.mark_read(&burn_a, now_ms()));
+    assert!(!pair.alice.mark_read(&burn_a, now_ms()).starts_expiry());
 
     let seq = pair.bob.last_seq();
-    assert!(pair.bob.mark_read(&burn_b, now_ms()));
+    assert!(pair.bob.mark_read(&burn_b, now_ms()).starts_expiry());
     pair.bob.save().await.unwrap();
     assert!(!pair.bob.state().messages.contains_key(&burn_b));
     assert_eq!(
         published_since(&pair.bob, seq),
         [Change::MessageExpired(burn_b.clone())]
     );
-    assert!(!pair.bob.mark_read(&burn_b, now_ms()), "once");
+    assert!(
+        !pair.bob.mark_read(&burn_b, now_ms()).starts_expiry(),
+        "once"
+    );
 
     // A read position past "after" (and "plain") reads it.
     let read = now_ms();
@@ -1059,7 +1062,7 @@ async fn deletions_survive_a_restart_and_a_failed_save() {
     alice.save().await.unwrap();
     let key_soon = sync_until_stored(&bob, &changes, "soon").await;
     let read = now_ms();
-    assert!(bob.mark_read(&key_soon, read));
+    assert!(bob.mark_read(&key_soon, read).starts_expiry());
     bob.save().await.unwrap();
     let soon = read + 1_000;
     assert_eq!(bob.next_expiry(), Some(soon));

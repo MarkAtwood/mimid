@@ -240,11 +240,17 @@ pub trait StoreApi: Send + Sync {
     ) -> ApiFuture<'a, Option<String>>;
     /// [`Store::save`].
     fn save(&self) -> ApiFuture<'_, Result<(), FileError>>;
-    /// [`Store::mark_read`].
+    /// [`Store::mark_read`], reporting [`Read::recorded`]: whether the
+    /// read was recorded, which is the front-end protocol's `changed`.
+    /// A caller that needs to know whether the read started the
+    /// message's expiry asks the [`Store`] itself; the socket does not
+    /// carry that fact (bead mimid-hehk.238 item 1).
     ///
     /// # Errors
     ///
     /// Never on a [`Store`]; [`ActionError::Remote`] over the socket.
+    ///
+    /// [`Read::recorded`]: crate::Read::recorded
     fn mark_read<'a>(&'a self, key: &'a str, at: u64) -> ApiFuture<'a, Result<bool, ActionError>>;
     /// [`Store::set_message_expiry`].
     ///
@@ -489,7 +495,9 @@ impl StoreApi for Store {
     }
 
     fn mark_read<'a>(&'a self, key: &'a str, at: u64) -> ApiFuture<'a, Result<bool, ActionError>> {
-        Box::pin(std::future::ready(Ok(Store::mark_read(self, key, at))))
+        Box::pin(std::future::ready(Ok(
+            Store::mark_read(self, key, at).recorded()
+        )))
     }
 
     fn set_message_expiry<'a>(

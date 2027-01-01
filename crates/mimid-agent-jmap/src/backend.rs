@@ -2331,9 +2331,14 @@ impl ChatMessageLifecycle for AgentChat {
         if !self
             .store
             .mark_read_with_disposition(message_id.as_ref(), read_at, &read_disposition)
+            .starts_expiry()
         {
             // The record had no read rule the object showed: delete it as
-            // the object was.
+            // the object was. This asks about the expiry, not about
+            // whether the read was recorded: an already-read record, and
+            // one that is not there, are deleted here too, as they were
+            // when the two questions shared one `bool` (bead
+            // mimid-hehk.238 item 1).
             self.store.expire(message_id.as_ref());
         }
         self.save_or_log().await;

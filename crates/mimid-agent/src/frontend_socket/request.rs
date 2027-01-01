@@ -1970,7 +1970,11 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
             ..ActionResult::default()
         }),
         Op::MarkRead { message, at } => action(ActionResult {
-            changed: Some(store.mark_read(&message, at)),
+            // Whether the read was recorded. It used to be whether the
+            // read started the message's expiry, so an ordinary message
+            // -- one with no read rule -- was recorded and reported
+            // here as `changed: false` (bead mimid-hehk.238 item 1).
+            changed: Some(store.mark_read(&message, at).recorded()),
             ..ActionResult::default()
         }),
         Op::Allow { user } => {

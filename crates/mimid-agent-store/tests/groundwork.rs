@@ -1574,6 +1574,39 @@ async fn setting_a_rooms_expiry_to_what_it_is_changes_nothing() {
     assert!(!bob.set_message_expiry(&room_key, Some(0)), "zero is none");
 }
 
+/// Oracle: bead mimid-hehk.238 item 1, and the front-end protocol note
+/// §4.4, which gives `MarkRead` the `changed` member: a first read of a
+/// message is recorded whether or not the message has a read rule, so
+/// it changed something; a second read of the same message, and a read
+/// of a message that is not there, change nothing.
+///
+/// The message here has no read rule, which is the ordinary case and
+/// the one the old `bool` got wrong: it reported the read rule's
+/// expiry, so a recorded read of an ordinary message was sent to a
+/// front end as `changed: false`.
+#[tokio::test]
+async fn a_first_read_is_a_change_even_without_a_read_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut alice, bob, room, _room_key, changes) = alice_and_bob(dir.path()).await;
+    alice.send_text(&room, "unread").await.unwrap();
+    until_store(&bob, &changes, |s| key_of(s, "unread").is_some()).await;
+    let key = key_of(&bob, "unread").unwrap();
+    let at = mimid_agent_store::sync::now_ms();
+
+    assert!(
+        !bob.mark_read("nosuchmessage", at).recorded(),
+        "no such message"
+    );
+    assert!(
+        bob.mark_read(&key, at).recorded(),
+        "the first read is recorded"
+    );
+    assert!(
+        !bob.mark_read(&key, at).recorded(),
+        "the second read changes nothing"
+    );
+}
+
 /// The bodies of `page`.
 fn bodies(page: &mimid_agent_store::Page) -> Vec<&str> {
     page.messages.iter().map(|m| m.body.as_str()).collect()

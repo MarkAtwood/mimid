@@ -381,7 +381,7 @@ async fn links_make_sightings_and_no_deletion_takes_them_back() {
     };
     let key = pair.send(&format!("see {uri}"), burn).await;
     let before = linked(bob, &uri, &key);
-    assert!(bob.mark_read(&key, now_ms()));
+    assert!(bob.mark_read(&key, now_ms()).starts_expiry());
     assert!(!bob.state().messages.contains_key(&key));
     kept.push((uri, before));
 
@@ -394,7 +394,7 @@ async fn links_make_sightings_and_no_deletion_takes_them_back() {
     let key = pair.send(&format!("see {uri}"), after).await;
     let before = linked(bob, &uri, &key);
     let read = now_ms();
-    assert!(bob.mark_read(&key, read));
+    assert!(bob.mark_read(&key, read).starts_expiry());
     assert_eq!(bob.expire_due(read + 2_000), std::slice::from_ref(&key));
     kept.push((uri, before));
 

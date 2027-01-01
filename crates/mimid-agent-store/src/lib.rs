@@ -166,7 +166,7 @@ pub use db::FileError;
 /// (bead mimid-hehk.354). Never `anyhow::Error`: this is a library's
 /// open-ended error (AGENTS.md).
 pub type FrontendError = Box<dyn std::error::Error + Send + Sync + 'static>;
-pub use expiry::ExpiryError;
+pub use expiry::{ExpiryError, Read};
 pub use feed::{Boot, Stale, TooOld};
 pub use history::{Direction, Page, Point};
 /// The agent's latency instruments, which `STATS a` reports (bead

@@ -801,10 +801,14 @@ impl Session {
         for key in std::mem::take(&mut self.delivered) {
             match self.shared.store.mark_read(&key, at).await {
                 // A read sets the Message's read state even when it has
-                // no read rule (decision mimid-1wgh.11.11.4), so save it
-                // for every read, not only one `mark_read` reports as an
-                // expiry change.
-                Ok(_) => changed = true,
+                // no read rule (decision mimid-1wgh.11.11.4), and that
+                // is now what the answer means: `mark_read` used to
+                // report the read rule's expiry instead, so this had to
+                // discard it and save for every read (bead
+                // mimid-hehk.238 item 1). Nothing is recorded for a
+                // message that is not there or was already read, and
+                // nothing to save then either.
+                Ok(recorded) => changed |= recorded,
                 Err(error) => failed = Some(error),
             }
         }

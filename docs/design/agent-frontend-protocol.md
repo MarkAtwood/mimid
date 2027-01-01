@@ -700,8 +700,7 @@ credentials; it has no error of its own (decision mimid-1wgh.382).
 `Subscribe`, `Ping`, `HideRoom`, `Allow`, `Deny`, `DeclineInvite` and
 `SendCallSignal` have no result. For the other Store actions,
 `ActionResult` holds what the `Store` method returns. `changed` means
-one thing, that the action changed something, with `MarkRead` the one
-exception noted in the table and below:
+one thing everywhere: the action changed something.
 
 | Request | Members |
 |---|---|
@@ -715,7 +714,7 @@ exception noted in the table and below:
 | `Edit`, `Retract`, `React`, `Unreact`, `Ban` | `record`, `outcome` |
 | `Unban` | `record` and `outcome`, or neither for no such ban |
 | `ForgetRoom`, `DeleteMessage`, `SetBanTerms`, `RenamePerson`, `BlockPerson`, `ForgetPerson`, `ForgetReadPosition`, `SetMessageExpiry` | `changed` |
-| `MarkRead` | `changed`, narrower here: whether the read started the message's expiry, not whether it recorded a read (see below) |
+| `MarkRead` | `changed` (the read was recorded) |
 | `Report` | `value`: `{room: uri, outcome: tstr}` |
 | `Consents`, `Devices` | `value`: an array of maps |
 | `ForgetDevice` | `value`: a map |

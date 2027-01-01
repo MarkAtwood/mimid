@@ -360,6 +360,60 @@ pub fn deadline(message: &Message, room: Option<&Room>, user: &str) -> Option<u6
     at
 }
 
+/// What [`Store::mark_read`] did.
+///
+/// A read carries two facts that a single `bool` cannot: whether the
+/// read was recorded at all, and whether it started the message's
+/// expiry. Callers want different ones -- a front end is told
+/// `changed`, while the JMAP backend's delete-on-read asks about the
+/// expiry -- and the old `bool` answered the second under the first's
+/// name, so an ordinary message, which has no read rule, was recorded
+/// and reported as `changed: false` (bead mimid-hehk.238 item 1).
+///
+/// `starts_expiry` hangs off [`Self::Recorded`] rather than sitting
+/// beside the outcome, because a read that was not recorded started
+/// nothing: the pair "no such message, and it started an expiry" is
+/// not a state this type can hold.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Read {
+    /// No message is stored under that key.
+    NoSuchMessage,
+    /// The message is there, but the read was not recorded: it is the
+    /// user's own message, or it was already read.
+    NotRecorded,
+    /// The read was recorded. `starts_expiry` is whether the message
+    /// has a read rule that counts from the read
+    /// ([`MessageExpiry::counts_from_read`]), which is what
+    /// starts a burn-on-read or read-triggered deletion.
+    Recorded {
+        /// Whether this read started the message's expiry.
+        starts_expiry: bool,
+    },
+}
+
+impl Read {
+    /// Whether the read was recorded, which is what the front-end
+    /// protocol's `changed` member reports
+    /// (docs/design/agent-frontend-protocol.md §4.4).
+    #[must_use]
+    pub const fn recorded(self) -> bool {
+        matches!(self, Self::Recorded { .. })
+    }
+
+    /// Whether the read started the message's expiry, which is the
+    /// question the JMAP backend's delete-on-read asks.
+    #[must_use]
+    pub const fn starts_expiry(self) -> bool {
+        matches!(
+            self,
+            Self::Recorded {
+                starts_expiry: true
+            }
+        )
+    }
+}
+
 impl Store {
     /// Wakes whatever waits for the next deletion ([`Store::next_expiry`]):
     /// a deadline may have come nearer.
@@ -449,16 +503,15 @@ impl Store {
     /// What a front end counts as a read is its own
     /// (docs/design/agent-frontends.md §7.22); a read shared from another
     /// of the user's devices comes here too, at that device's read time.
-    /// The caller saves. Returns whether the read rule changed anything
-    /// (the expiry meaning the return has always had), not whether the
-    /// message's read state changed.
-    pub fn mark_read_with_disposition(&self, key: &str, at: u64, disposition: &str) -> bool {
+    /// The caller saves. The returned [`Read`] says both whether the
+    /// read was recorded and whether it started the message's expiry.
+    pub fn mark_read_with_disposition(&self, key: &str, at: u64, disposition: &str) -> Read {
         self.mark_read_inner(key, at, disposition, true)
     }
 
     /// [`Store::mark_read_with_disposition`] with the JMAP default
     /// `"displayed"`.
-    pub fn mark_read(&self, key: &str, at: u64) -> bool {
+    pub fn mark_read(&self, key: &str, at: u64) -> Read {
         self.mark_read_inner(key, at, "displayed", true)
     }
 
@@ -466,22 +519,22 @@ impl Store {
     /// user's clients reports (decision mimid-1wgh.11.11.4): the same
     /// read state and read-rule processing, but no MIMI receipt, since
     /// the client that read the message already sent one.
-    pub(crate) fn mark_read_without_receipt(&self, key: &str, at: u64, disposition: &str) -> bool {
+    pub(crate) fn mark_read_without_receipt(&self, key: &str, at: u64, disposition: &str) -> Read {
         self.mark_read_inner(key, at, disposition, false)
     }
 
     /// The shared implementation of a read: sets the read state once,
     /// processes the read rule, records the change for JMAP, and, when
     /// `send_receipt` is true, queues the MIMI read report.
-    fn mark_read_inner(&self, key: &str, at: u64, disposition: &str, send_receipt: bool) -> bool {
+    fn mark_read_inner(&self, key: &str, at: u64, disposition: &str, send_receipt: bool) -> Read {
         let (changed_expiry, burn, receipt) = {
             let mut state = self.state();
             let Some(message) = state.messages.get_mut(key) else {
-                return false;
+                return Read::NoSuchMessage;
             };
             let received = matches!(&message.sender, Sender::User(u) if *u != self.user);
             if !received || message.read_at.is_some() {
-                return false;
+                return Read::NotRecorded;
             }
             let changed_expiry = message.expiry.counts_from_read();
             let burn = message.expiry.burn_on_read;
@@ -499,7 +552,9 @@ impl Store {
         if receipt {
             self.want_sync();
         }
-        changed_expiry
+        Read::Recorded {
+            starts_expiry: changed_expiry,
+        }
     }
 
     /// Sets the local expiry policy of room `key`
