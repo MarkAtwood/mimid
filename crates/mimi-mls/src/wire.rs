@@ -376,6 +376,35 @@ macro_rules! opaque_wire_type {
     };
 }
 
+/// Defines a wire type that holds only its encoding and decodes through
+/// the emls type `$emls`.
+///
+/// [`opaque_wire_type`]'s counterpart for the structures decision
+/// mimid-1wgh.405 moves to emls. The two differ only in which library
+/// reads the bytes; both keep the encoding verbatim, because a
+/// signature or a hash may cover it.
+macro_rules! emls_wire_type {
+    ($(#[$meta:meta])* $name:ident => $emls:ty) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        pub struct $name {
+            bytes: Vec<u8>,
+        }
+
+        crate::wire::impl_encoding_from_bytes!($name);
+
+        impl tls_codec::Deserialize for $name {
+            fn tls_deserialize<R: std::io::Read>(
+                bytes: &mut R,
+            ) -> Result<Self, tls_codec::Error> {
+                let (_, bytes) = crate::wire::decode_emls::<$emls, R>(bytes)?;
+                Ok(Self { bytes })
+            }
+        }
+    };
+}
+
+use emls_wire_type;
 use impl_encoding_from_bytes;
 use opaque_wire_type;
 

@@ -9,12 +9,12 @@ use openmls::ciphersuite::hash_ref::make_key_package_ref;
 use openmls::extensions::Extensions;
 use openmls::key_packages::KeyPackageIn;
 use openmls::key_packages::errors::KeyPackageVerifyError;
-use openmls::messages::group_info::{GroupInfo as OpenMlsGroupInfo, VerifiableGroupInfo};
+use openmls::messages::group_info::GroupInfo as OpenMlsGroupInfo;
 use openmls::versions::ProtocolVersion;
 use openmls_rust_crypto::RustCrypto;
 use tls_codec::{Deserialize, Serialize, Size, VLBytes};
 
-use super::{decode_canonical, decode_emls, impl_encoding_from_bytes, opaque_wire_type};
+use super::{decode_emls, emls_wire_type, impl_encoding_from_bytes, opaque_wire_type};
 use crate::{ComponentId, ErrorSource};
 
 /// RFC 9420 §17.1: `uint16 CipherSuite`.
@@ -98,10 +98,14 @@ impl Credential {
 
 impl Deserialize for Credential {
     fn tls_deserialize<R: Read>(bytes: &mut R) -> Result<Self, tls_codec::Error> {
-        let (credential, bytes) = decode_canonical::<spec::Credential, R>(bytes)?;
+        let (credential, bytes) = decode_emls::<::emls::messages::Credential, R>(bytes)?;
         // RFC 9420 §5.3: a basic credential's body is its `identity<V>`.
-        let identity = (credential.credential_type == spec::CREDENTIAL_TYPE_BASIC)
-            .then(|| credential.content.as_slice().to_vec());
+        let identity = match &credential {
+            ::emls::messages::Credential::Basic { identity } => {
+                Some(AsRef::<[u8]>::as_ref(identity).to_vec())
+            }
+            _ => None,
+        };
         Ok(Self { bytes, identity })
     }
 }
@@ -145,14 +149,14 @@ impl HPKECiphertext {
     }
 }
 
-opaque_wire_type! {
+emls_wire_type! {
     /// RFC 9420 §7.2: `Capabilities`.
-    Capabilities => spec::Capabilities
+    Capabilities => ::emls::messages::Capabilities
 }
 
-opaque_wire_type! {
+emls_wire_type! {
     /// RFC 9420 §11.1: `RequiredCapabilities`.
-    RequiredCapabilities => spec::RequiredCapabilities
+    RequiredCapabilities => ::emls::messages::RequiredCapabilities
 }
 
 /// RFC 9420 §12.1.8.1: `ExternalSender`, one entry of the
@@ -184,29 +188,32 @@ impl ExternalSender {
 
 impl Deserialize for ExternalSender {
     fn tls_deserialize<R: Read>(bytes: &mut R) -> Result<Self, tls_codec::Error> {
-        let (sender, bytes) = decode_canonical::<spec::ExternalSender, R>(bytes)?;
+        let (sender, bytes) = decode_emls::<::emls::messages::ExternalSender, R>(bytes)?;
         // `Credential` is this crate's newtype, which keeps its own
         // bytes, so it is read from the canonical bytes just checked
-        // rather than rebuilt from `sender.credential`.
+        // rather than rebuilt from `sender.credential`. The key is an
+        // `opaque<V>`, so its encoding is its length header plus its
+        // bytes, and the credential starts after it.
+        let key_len = emls_codec::Encode::to_bytes(&sender.signature_key)
+            .map_err(|_| tls_codec::Error::EncodingError("a re-encoded key".to_owned()))?
+            .len();
         let credential = Credential::tls_deserialize_exact(
-            bytes
-                .get(sender.signature_key.tls_serialized_len()..)
-                .ok_or(tls_codec::Error::EndOfStream)?,
+            bytes.get(key_len..).ok_or(tls_codec::Error::EndOfStream)?,
         )?;
         Ok(Self {
-            signature_key: sender.signature_key.as_slice().to_vec(),
+            signature_key: AsRef::<[u8]>::as_ref(&sender.signature_key).to_vec(),
             credential,
             bytes,
         })
     }
 }
 
-opaque_wire_type! {
+emls_wire_type! {
     /// RFC 9420 §10: `KeyPackage`.
     ///
     /// Decoding checks structure only. [`KeyPackage::verify`] checks the
     /// signatures, ciphersuite and lifetime.
-    KeyPackage => spec::KeyPackage
+    KeyPackage => ::emls::messages::KeyPackage
 }
 
 /// RFC 9420 suite 1, the only suite mimid supports (decision mimid-1wgh.23).
@@ -630,12 +637,15 @@ impl Welcome {
 
 impl Deserialize for Welcome {
     fn tls_deserialize<R: Read>(bytes: &mut R) -> Result<Self, tls_codec::Error> {
-        let (welcome, bytes) = decode_canonical::<spec::Welcome, R>(bytes)?;
+        let (welcome, bytes) = decode_emls::<::emls::messages::Welcome, R>(bytes)?;
         let new_member_refs = welcome
             .secrets
             .iter()
             .map(|secrets| {
-                KeyPackageRef::tls_deserialize_exact(secrets.new_member.tls_serialize_detached()?)
+                let encoded = emls_codec::Encode::to_bytes(&secrets.new_member).map_err(|_| {
+                    tls_codec::Error::EncodingError("a re-encoded KeyPackageRef".to_owned())
+                })?;
+                KeyPackageRef::tls_deserialize_exact(encoded)
             })
             .collect::<Result<_, _>>()?;
         Ok(Self {
@@ -716,16 +726,29 @@ impl GroupInfo {
 
 impl Deserialize for GroupInfo {
     fn tls_deserialize<R: Read>(bytes: &mut R) -> Result<Self, tls_codec::Error> {
-        let (group_info, bytes) = decode_canonical::<VerifiableGroupInfo, R>(bytes)?;
+        let (group_info, bytes) = decode_emls::<::emls::messages::GroupInfo, R>(bytes)?;
+        let has_ratchet_tree_extension = group_info
+            .extensions
+            .get(::emls::messages::ExtensionType::RATCHET_TREE)
+            .is_some();
+        // The list is decoded again through its own type rather than
+        // taken from the GroupInfo: emls reads an extension's body as
+        // opaque bytes, so decoding the GroupInfo says nothing about
+        // whether a ratchet_tree inside it is well formed, whether a
+        // type appears twice, or whether it belongs in a GroupInfo at
+        // all. `GroupInfoExtensions` is where those three checks live.
+        //
+        // The whole GroupInfo round-tripped above, so re-encoding the
+        // list reproduces the bytes it arrived in.
+        let extensions = GroupInfoExtensions::tls_deserialize_exact(
+            emls_codec::Encode::to_bytes(&group_info.extensions).map_err(|_| {
+                tls_codec::Error::EncodingError("a re-encoded extension list".to_owned())
+            })?,
+        )?;
         Ok(Self {
             bytes,
-            extensions: GroupInfoExtensions {
-                // The whole GroupInfo round-tripped above, so
-                // re-encoding the list reproduces the bytes it arrived
-                // in.
-                bytes: group_info.extensions().tls_serialize_detached()?,
-            },
-            has_ratchet_tree_extension: group_info.extensions().ratchet_tree().is_some(),
+            extensions,
+            has_ratchet_tree_extension,
         })
     }
 }
