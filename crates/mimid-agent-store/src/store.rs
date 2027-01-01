@@ -61,6 +61,12 @@ pub trait Frontend: Send + Sync {
     /// read ([`Store::may_read_blob`]). So a front end keeps in `ext` only
     /// an id that [`Store::may_read_blob`] allowed when it was written
     /// (bead mimid-hehk.67). None by default.
+    ///
+    /// Called with the store's state lock held, so read `state` and
+    /// nothing else: a call back into the [`Store`] deadlocks. It used
+    /// to be given a copy of the records, until the copy turned out to
+    /// cost more than the work it saved a wait for (bead
+    /// mimid-hehk.260.1).
     fn named_blobs(&self, state: &State) -> BTreeSet<String> {
         let _ = state;
         BTreeSet::new()
@@ -769,17 +775,27 @@ impl Store {
     /// transaction.
     ///
     /// The rows and the blobs the records name are worked out first,
-    /// from a copy of the records, before the turn of the file's write
-    /// gate (`mimid_agent_core::write_gate`), at which every other user's
+    /// before the turn of the file's write gate
+    /// (`mimid_agent_core::write_gate`), at which every other user's
     /// writes wait: that work is in proportion to this user's history
     /// (bead mimid-hehk.6). With nothing to write (no row differs from
     /// the last save, no self-state register changed, no delivery) no
     /// turn is taken at all.
+    ///
+    /// It is done under the state lock rather than over a copy of the
+    /// records. The copy cost as much as the work it was avoiding a
+    /// wait for: measured at 200_000 messages, cloning the `State` was
+    /// 146ms of a 374ms save, more than the serialization itself (bead
+    /// mimid-hehk.260.1). So a reader of this user's state waits for
+    /// the rows to be built instead of proceeding against a copy.
+    /// [`Store::own_blobs`] already took the two locks in this order.
     async fn write(&self, delivered: Option<(&mut Agent, Receipt)>) -> Result<(), FileError> {
         let (prepared, own_blobs) = {
-            let state = self.state().clone();
-            // From the same copy: the front ends' part reads the state
-            // (Frontend::named_blobs).
+            // One lock for both: the front ends' part reads the state
+            // too (Frontend::named_blobs), and the two must see the
+            // same records, or a blob could be let go while the rows
+            // being written still name it.
+            let state = self.state();
             let own_blobs = self.own_blobs_in(&state);
             (Prepared::of(&state)?, own_blobs)
         };
