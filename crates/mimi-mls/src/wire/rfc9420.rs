@@ -6,10 +6,8 @@ use std::time::SystemTime;
 pub(crate) mod spec;
 
 use openmls::ciphersuite::hash_ref::make_key_package_ref;
-use openmls::extensions::Extensions;
 use openmls::key_packages::KeyPackageIn;
 use openmls::key_packages::errors::KeyPackageVerifyError;
-use openmls::messages::group_info::GroupInfo as OpenMlsGroupInfo;
 use openmls::versions::ProtocolVersion;
 use openmls_rust_crypto::RustCrypto;
 use tls_codec::{Deserialize, Serialize, Size, VLBytes};
@@ -658,15 +656,85 @@ impl Deserialize for Welcome {
 /// RFC 9420 §7.2: the `ratchet_tree` extension type.
 const RATCHET_TREE_EXTENSION: u16 = 0x0002;
 
-opaque_wire_type! {
-    /// RFC 9420 §12.4.3: a GroupInfo's `extensions` field, the
-    /// `Extension extensions<V>` vector of §7.2 with its length prefix
-    /// (a single `0x00` byte for an empty list).
-    ///
-    /// Decoding rejects a duplicate extension type and an extension
-    /// type RFC 9420 does not allow in a GroupInfo. A known extension
-    /// must be well formed; an unknown one is kept as received.
-    GroupInfoExtensions => Extensions<OpenMlsGroupInfo>
+/// RFC 9420 §12.4.3: a GroupInfo's `extensions` field, the
+/// `Extension extensions<V>` vector of §7.2 with its length prefix
+/// (a single `0x00` byte for an empty list).
+///
+/// Decoding rejects a duplicate extension type and an extension
+/// type RFC 9420 does not allow in a GroupInfo. A known extension
+/// must be well formed; an unknown one is kept as received.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GroupInfoExtensions {
+    bytes: Vec<u8>,
+}
+
+crate::wire::impl_encoding_from_bytes!(GroupInfoExtensions);
+
+impl Deserialize for GroupInfoExtensions {
+    fn tls_deserialize<R: Read>(bytes: &mut R) -> Result<Self, tls_codec::Error> {
+        let (extensions, bytes) = decode_emls::<::emls::messages::Extensions, R>(bytes)?;
+        check_group_info_extensions(&extensions)?;
+        Ok(Self { bytes })
+    }
+}
+
+/// The rules RFC 9420 puts on a GroupInfo's extension list, which
+/// emls's `Extensions` decode does not apply: its `Decode` reads the
+/// encoding and leaves every rule to the caller, and each extension's
+/// body stays opaque bytes (bead mimid-xhtb.11.6.6).
+///
+/// Placement comes from the registry rather than a table of mimid's
+/// own. `Registry::extension_messages` answers for an add-on type
+/// whose handler declares where it belongs as well as for the five
+/// RFC 9420 rows, so a copy of those rows would be wrong the first
+/// time mimid registered a handler with a placement. A type the
+/// registry does not place is unrecognized, and §13 has the client
+/// ignore it, so it passes.
+fn check_group_info_extensions(
+    extensions: &::emls::messages::Extensions,
+) -> Result<(), tls_codec::Error> {
+    use ::emls::messages::{ExtensionMessages, ExtensionType, ExternalPub, RatchetTree};
+
+    // §13.4: a list "MUST NOT have more than one extension of any
+    // given type".
+    if extensions.has_duplicates() {
+        return Err(tls_codec::Error::DecodingError(
+            "duplicate extension type in a GroupInfo".to_owned(),
+        ));
+    }
+    // §17.3: `application_id` is leaf-node only; `required_capabilities`
+    // and `external_senders` are group-context only. MUST-ignore is
+    // scoped to unrecognized types (decision mimid-1wgh.394), so a
+    // recognized type in the wrong message is a protocol violation and
+    // a parse-time refusal fails closed.
+    for ty in extensions.types() {
+        if crate::wire::emls_registry()
+            .extension_messages(ty)
+            .is_some_and(|where_it_goes| !where_it_goes.contains(ExtensionMessages::GROUP_INFO))
+        {
+            return Err(tls_codec::Error::DecodingError(format!(
+                "extension type {:#06x} may not appear in a GroupInfo (RFC 9420 §17.3)",
+                ty.0
+            )));
+        }
+    }
+    // The two bodies this list may carry are parsed, so that a known
+    // extension must be well formed: §12.4.3.2's `external_pub`, one
+    // HPKEPublicKey `opaque<V>`, and §12.4.3.3's `ratchet_tree`. Both
+    // go through `decode_exact`, which refuses trailing bytes.
+    extensions
+        .decode_ext::<ExternalPub>(ExtensionType::EXTERNAL_PUB)
+        .map_err(|_| {
+            tls_codec::Error::DecodingError(
+                "external_pub is not one HPKEPublicKey opaque<V>".to_owned(),
+            )
+        })?;
+    extensions
+        .decode_ext_with::<RatchetTree>(ExtensionType::RATCHET_TREE, crate::wire::emls_registry())
+        .map_err(|_| {
+            tls_codec::Error::DecodingError("ratchet_tree is not a RatchetTree".to_owned())
+        })?;
+    Ok(())
 }
 
 impl GroupInfoExtensions {
