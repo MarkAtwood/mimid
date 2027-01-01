@@ -7,7 +7,6 @@ pub(crate) mod spec;
 
 use openmls::ciphersuite::hash_ref::make_key_package_ref;
 use openmls::extensions::Extensions;
-use openmls::framing::{MlsMessageBodyIn, MlsMessageIn};
 use openmls::key_packages::KeyPackageIn;
 use openmls::key_packages::errors::KeyPackageVerifyError;
 use openmls::messages::group_info::{GroupInfo as OpenMlsGroupInfo, VerifiableGroupInfo};
@@ -15,7 +14,7 @@ use openmls::versions::ProtocolVersion;
 use openmls_rust_crypto::RustCrypto;
 use tls_codec::{Deserialize, Serialize, Size, VLBytes};
 
-use super::{decode_canonical, impl_encoding_from_bytes, opaque_wire_type};
+use super::{decode_canonical, decode_emls, impl_encoding_from_bytes, opaque_wire_type};
 use crate::{ComponentId, ErrorSource};
 
 /// RFC 9420 §17.1: `uint16 CipherSuite`.
@@ -814,6 +813,15 @@ impl ContentType {
             openmls::framing::ContentType::Commit => Self::Commit,
         }
     }
+
+    /// emls's content type as this crate's.
+    fn from_emls(content_type: emls::messages::ContentType) -> Self {
+        match content_type {
+            emls::messages::ContentType::Application => Self::Application,
+            emls::messages::ContentType::Proposal => Self::Proposal,
+            emls::messages::ContentType::Commit => Self::Commit,
+        }
+    }
 }
 
 /// RFC 9420 §6: `MLSMessage`.
@@ -914,66 +922,12 @@ impl MLSMessage {
     }
 }
 
-/// The UpdatePath LeafNode's `signature_key` of the Commit in `bytes`, a
-/// whole MLSMessage holding a PublicMessage, and the bytes after it. The
-/// layout up to that field is fixed (RFC 9420 §6, §6.2, §12.4, §7.2):
-/// `version`, `wire_format`, then FramedContent `group_id<V>`, `epoch`,
-/// `Sender` (one octet: 1 for `member`, followed by a `uint32
-/// leaf_index`; 4 for `new_member_commit`, followed by nothing),
-/// `authenticated_data<V>`, `content_type` (3 for commit), then Commit
-/// `proposals<V>`, `optional<UpdatePath>`, and in the UpdatePath's
-/// LeafNode `encryption_key<V>` and `signature_key<V>`. The message
-/// decoded already, so a failure here only means "not one".
-fn commit_path_leaf(bytes: &[u8]) -> Option<(Vec<u8>, &[u8])> {
-    let mut rest = bytes.get(4..)?;
-    let skip = |rest: &mut &[u8]| VLBytes::tls_deserialize(rest).ok().map(drop);
-    skip(&mut rest)?; // group_id
-    rest = rest.get(8..)?; // epoch
-    let (&sender_type, after) = rest.split_first()?;
-    rest = match sender_type {
-        1 => after.get(4..)?, // leaf_index
-        4 => after,
-        _ => return None,
-    };
-    skip(&mut rest)?; // authenticated_data
-    let (&content_type, after) = rest.split_first()?;
-    if content_type != 3 {
-        return None;
-    }
-    rest = after;
-    skip(&mut rest)?; // proposals
-    let (&path_present, after) = rest.split_first()?;
-    if path_present != 1 {
-        return None;
-    }
-    rest = after;
-    skip(&mut rest)?; // encryption_key
-    let signature_key = VLBytes::tls_deserialize(&mut rest).ok()?;
-    Some((signature_key.as_slice().to_vec(), rest))
-}
-
-/// The BasicCredential identity of the UpdatePath leaf of the external
-/// Commit in `bytes` ([`commit_path_leaf`]), and that leaf's
-/// `signature_key`: after `signature_key` comes the Credential,
-/// `credential_type` (1 for basic) and `identity<V>`. The caller has
-/// checked the sender is `new_member_commit`.
-fn external_commit_identity(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    let (signature_key, mut rest) = commit_path_leaf(bytes)?;
-    let credential_type = u16::from_be_bytes([*rest.first()?, *rest.get(1)?]);
-    if credential_type != 1 {
-        return None;
-    }
-    rest = rest.get(2..)?;
-    VLBytes::tls_deserialize(&mut rest)
-        .ok()
-        .map(|identity| (identity.as_slice().to_vec(), signature_key))
-}
-
 impl Deserialize for MLSMessage {
     fn tls_deserialize<R: Read>(bytes: &mut R) -> Result<Self, tls_codec::Error> {
-        let (message, bytes) = decode_canonical::<MlsMessageIn, R>(bytes)?;
-        let body = message.extract();
-        let mut message = Self {
+        use emls::messages::{Content, MlsMessageBody, Sender};
+
+        let (message, bytes) = decode_emls::<emls::messages::MlsMessage, R>(bytes)?;
+        let mut this = Self {
             bytes,
             wire_format: WireFormat::MlsPublicMessage,
             content_type: None,
@@ -984,44 +938,74 @@ impl Deserialize for MLSMessage {
             external_commit_signature_key: None,
             commit_path_signature_key: None,
         };
-        match body {
-            MlsMessageBodyIn::PublicMessage(m) => {
-                message.content_type = Some(ContentType::from_openmls(m.content_type()));
-                message.group_id = Some(m.group_id().as_slice().to_vec());
-                message.epoch = Some(m.epoch().as_u64());
-                if matches!(m.sender(), openmls::prelude::Sender::NewMemberCommit)
-                    && let Some((identity, key)) = external_commit_identity(&message.bytes)
+        match message.body {
+            MlsMessageBody::PublicMessage(public) => {
+                let content = public.content;
+                let sender = content.sender;
+                this.content_type = Some(ContentType::from_emls(content.content.content_type()));
+                this.group_id = Some(content.group_id);
+                this.epoch = Some(content.epoch);
+                // RFC 9420 §6.2: a PublicMessage's FramedContent is in
+                // the clear, so a Commit's UpdatePath leaf is readable
+                // here, without group state. Nothing in it is
+                // authenticated: the hub's MLS validation checks the
+                // Commit, and these fields only tell a provider which
+                // of its users' clients sent it, and which user an
+                // external joiner is joining as (RFC 9420 §12.4.3.2).
+                if matches!(sender, Sender::Member(_) | Sender::NewMemberCommit)
+                    && let Content::Commit(commit) = content.content
+                    && let Some(path) = commit.path
                 {
-                    message.external_commit_identity = Some(identity);
-                    message.external_commit_signature_key = Some(key);
-                }
-                if matches!(
-                    m.sender(),
-                    openmls::prelude::Sender::Member(_) | openmls::prelude::Sender::NewMemberCommit
-                ) {
-                    message.commit_path_signature_key =
-                        commit_path_leaf(&message.bytes).map(|(key, _)| key);
+                    let leaf = path.leaf_node;
+                    this.commit_path_signature_key = Some(leaf.signature_key.clone());
+                    if sender == Sender::NewMemberCommit
+                        && let emls::messages::Credential::Basic { identity } = leaf.credential
+                    {
+                        this.external_commit_identity = Some(identity);
+                        this.external_commit_signature_key = Some(leaf.signature_key);
+                    }
                 }
             }
-            MlsMessageBodyIn::PrivateMessage(m) => {
-                message.wire_format = WireFormat::MlsPrivateMessage;
-                message.content_type = Some(ContentType::from_openmls(m.content_type()));
-                message.group_id = Some(m.group_id().as_slice().to_vec());
-                message.epoch = Some(m.epoch().as_u64());
-                message.authenticated_data = Some(m.aad().to_vec());
+            MlsMessageBody::PrivateMessage(private) => {
+                this.wire_format = WireFormat::MlsPrivateMessage;
+                this.content_type = Some(ContentType::from_emls(private.content_type));
+                this.group_id = Some(private.group_id);
+                this.epoch = Some(private.epoch);
+                this.authenticated_data = Some(private.authenticated_data);
             }
-            MlsMessageBodyIn::Welcome(_) => message.wire_format = WireFormat::MlsWelcome,
-            MlsMessageBodyIn::GroupInfo(_) => message.wire_format = WireFormat::MlsGroupInfo,
-            MlsMessageBodyIn::KeyPackage(_) => message.wire_format = WireFormat::MlsKeyPackage,
-            MlsMessageBodyIn::SemiPrivateMessage(m) => {
-                message.wire_format = WireFormat::MlsSemiPrivateMessage;
-                message.content_type = Some(ContentType::from_openmls(m.content_type()));
-                message.group_id = Some(m.group_id().as_slice().to_vec());
-                message.epoch = Some(m.epoch().as_u64());
-                message.authenticated_data = Some(m.authenticated_data().to_vec());
+            MlsMessageBody::Welcome(_) => this.wire_format = WireFormat::MlsWelcome,
+            MlsMessageBody::GroupInfo(_) => this.wire_format = WireFormat::MlsGroupInfo,
+            MlsMessageBody::KeyPackage(_) => this.wire_format = WireFormat::MlsKeyPackage,
+            // An add-on wire format, which emls accepts only when a
+            // parser for it is registered, so this crate's registry
+            // decides the set: today, SemiPrivateMessage and nothing
+            // else. Its parser kept the body's bytes rather than its
+            // value, so the clear header fields are read back from
+            // them.
+            MlsMessageBody::Other { wire_format, body } => {
+                if wire_format != emls_semiprivate::WIRE_FORMAT {
+                    return Err(tls_codec::Error::UnknownValue(wire_format.0.into()));
+                }
+                let frame: emls_semiprivate::SemiPrivateMessage =
+                    emls_codec::decode_exact_with(&body, super::emls_registry())
+                        .map_err(|e| tls_codec::Error::DecodingError(e.to_string()))?;
+                this.wire_format = WireFormat::MlsSemiPrivateMessage;
+                this.content_type = Some(ContentType::from_emls(frame.content_type));
+                this.group_id = Some(frame.group_id);
+                this.epoch = Some(frame.epoch);
+                this.authenticated_data = Some(frame.authenticated_data);
+            }
+            // `MlsMessageBody` is `#[non_exhaustive]`: a later emls adds
+            // a body this crate has never seen, and a wire type that
+            // reports fields it did not read would be worse than one
+            // that refuses the message.
+            _ => {
+                return Err(tls_codec::Error::DecodingError(
+                    "an MLSMessage body this crate does not know".to_owned(),
+                ));
             }
         }
-        Ok(message)
+        Ok(this)
     }
 }
 

@@ -74,7 +74,9 @@ pub(crate) mod rfc9420;
 mod semiprivate;
 
 use std::io::{self, Read, Write};
+use std::sync::LazyLock;
 
+use emls::registry::Registry;
 use tls_codec::{Deserialize, Serialize, VLBytes};
 
 pub use app_data::AppDataDictionary;
@@ -100,6 +102,72 @@ pub use semiprivate::{
     SEMIPRIVATE_WIRE_FORMAT, SemiPrivateContentAAD, SemiPrivateMessage, SemiPrivateMessageContent,
     SemiPrivateMessageContext, UnsealError,
 };
+
+/// The most bytes one MLS structure may take, which is what each
+/// variable-length vector may hold: RFC 9420 encodes every such vector
+/// with at most a four-octet length whose top two bits are the length of
+/// the length, so 2^30 - 1 is the format's own ceiling.
+///
+/// emls makes the budget an argument of its Read-boundary decoder, where
+/// tls_codec left it implicit. This value is that implicit limit written
+/// down, so moving a decoder to emls changes what it accepts in no way.
+/// AGENTS.md asks for a limit computed from what it guards in preference
+/// to a fixed number, and this is the fixed number: threading the
+/// enclosing MIMI message's remaining length down to here is bead
+/// mimid-xhtb.11.6's plan point 1(c) and is deliberately not done in the
+/// same change as the decoder swap.
+const MAX_STRUCTURE_BYTES: usize = (1 << 30) - 1;
+
+/// The add-on code points this crate reads, as emls's [`Registry`].
+///
+/// RFC 9420 leaves wire formats, proposal types and credential types to
+/// open registries, and emls follows it: a code point it does not define
+/// is decoded by a parser the application registers, and refused when
+/// none is. The OpenMLS fork has the same code points as variants of its
+/// own enums, which is most of why the fork exists (bead mimid-mj94).
+/// Registering them here is the replacement for those variants.
+///
+/// This registry decodes; it does not validate. The handlers that
+/// `emls_extensions::register` installs alongside the parsers judge
+/// proposals and extensions inside a group, and nothing in [`crate::wire`]
+/// has a group. The backend's registry, which does have one and carries
+/// mimid's components with it, is bead mimid-xhtb.3.4.3; when it lands,
+/// the two must register the same parsers, or the crate will disagree
+/// with itself about which code points exist.
+pub(crate) fn emls_registry() -> &'static Registry {
+    static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
+        let mut registry = Registry::new();
+        // mls-extensions-11: the AppDataUpdate, AppEphemeral and
+        // SelfRemove proposal bodies. No components: a component list
+        // is what the handlers check an update against, and this
+        // registry only parses.
+        emls_extensions::register(&mut registry, core::iter::empty());
+        // semiprivatemessage-08 §3.1: the mls_semiprivate_message wire
+        // format's body.
+        emls_semiprivate::register(&mut registry);
+        // A proposal type with no parser above reads its body as one
+        // opaque<V> instead of making the message unreadable
+        // (decision mimid-1wgh.409). RFC 9420 §12.1's Proposal is a
+        // select with no default arm, so the spec does not say how an
+        // unregistered type is framed; Haven, the OpenMLS fork and
+        // mls-rs all write it length-prefixed, which is what lets the
+        // message be read past and re-encoded byte for byte.
+        //
+        // The bet this takes: a peer that writes such a body with no
+        // length prefix is misframed here rather than refused, and
+        // the symptom is a decode error further on instead of a clean
+        // refusal at the type. mls-rs offers that shape through its CustomDecoder
+        // trait, so it is a real encoding and not a hypothetical.
+        //
+        // Decoding is not admission. emls refuses a Proposal::Other
+        // with no registered handler when a Commit is applied, and
+        // §7.3's capability check refuses a type no member lists;
+        // neither was reachable while decoding refused first.
+        registry.read_unregistered_proposals_as_opaque();
+        registry
+    });
+    &REGISTRY
+}
 
 /// A reader that keeps a copy of every byte read through it.
 struct Recorder<'a, R> {
@@ -141,6 +209,48 @@ where
         ));
     }
     Ok((value, recorder.consumed))
+}
+
+/// Reads one `T` from `reader` with emls's decoder and returns it with
+/// the exact bytes it consumed, leaving whatever follows in `reader`.
+///
+/// This is [`decode_canonical`]'s counterpart for the types decision
+/// mimid-1wgh.405 moves to emls, and it needs no re-encoding check of
+/// its own: `decode_from_read_with` re-encodes every value and refuses
+/// input its encoding does not reproduce.
+///
+/// # Errors
+///
+/// Returns [`tls_codec::Error::EndOfStream`] for truncated input and
+/// [`tls_codec::Error::DecodingError`] for everything else emls refuses,
+/// including a non-canonical encoding, an unregistered code point and a
+/// value over [`MAX_STRUCTURE_BYTES`].
+fn decode_emls<T, R>(reader: &mut R) -> Result<(T, Vec<u8>), tls_codec::Error>
+where
+    T: emls_codec::Decode + emls_codec::Encode,
+    R: Read,
+{
+    emls_codec::read::decode_from_read_with::<T, R>(reader, MAX_STRUCTURE_BYTES, emls_registry())
+        .map(emls_codec::read::Decoded::into_parts)
+        .map_err(emls_error)
+}
+
+/// emls's refusal as the error [`tls_codec::Deserialize`] must return.
+///
+/// Truncation keeps its own variant, because callers reading a stream
+/// tell "not enough bytes yet" from "these bytes are wrong" by it.
+/// Everything else becomes a message, since tls_codec has no variant
+/// that carries another library's error.
+fn emls_error(error: emls_codec::read::ReadDecodeError) -> tls_codec::Error {
+    use emls_codec::read::ReadDecodeError;
+
+    match error {
+        ReadDecodeError::Io(e) => e.into(),
+        ReadDecodeError::Decode(e) if e.kind == emls_codec::DecodeErrorKind::UnexpectedEnd => {
+            tls_codec::Error::EndOfStream
+        }
+        other => tls_codec::Error::DecodingError(other.to_string()),
+    }
 }
 
 /// Checks that the `authenticated_data` of a TLS-encoded PublicMessage or
