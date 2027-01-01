@@ -82,7 +82,7 @@ impl HiddenRooms {
     /// record's URI is.
     fn has_key(&self, state: &State, room: &str) -> bool {
         state
-            .rooms
+            .rooms()
             .get(room)
             .is_some_and(|record| self.contains(&record.uri))
     }
@@ -100,7 +100,7 @@ impl Store {
         let candidates: Vec<String> = {
             let state = self.state();
             state
-                .rooms
+                .rooms()
                 .values()
                 .map(|room| room.uri.clone())
                 .chain(state.invites.iter().filter_map(|i| i.room.clone()))
@@ -213,7 +213,7 @@ fn wire<T: Serialize>(kind: Kind, key: &str, record: &T) -> Option<WireRecord> {
 pub fn record(state: &State, kind: Kind, key: &str, hidden: &HiddenRooms) -> Option<WireRecord> {
     match kind {
         Kind::Room => state
-            .rooms
+            .rooms()
             .get(key)
             .filter(|room| !hidden.contains(&room.uri))
             .and_then(|room| wire(kind, key, room)),
@@ -222,20 +222,20 @@ pub fn record(state: &State, kind: Kind, key: &str, hidden: &HiddenRooms) -> Opt
             .as_ref()
             .filter(|chat| chat.key == key)
             .and_then(|chat| wire(kind, key, chat)),
-        Kind::Person => state.people.get(key).and_then(|p| wire(kind, key, p)),
-        Kind::Client => state.clients.get(key).and_then(|c| wire(kind, key, c)),
+        Kind::Person => state.people().get(key).and_then(|p| wire(kind, key, p)),
+        Kind::Client => state.clients().get(key).and_then(|c| wire(kind, key, c)),
         Kind::Message => state
-            .messages
+            .messages()
             .get(key)
             .filter(|m| !hidden.has_key(state, &m.room))
             .and_then(|m| wire(kind, key, m)),
         Kind::Ban => state
-            .bans
+            .bans()
             .get(key)
             .filter(|b| !hidden.has_key(state, &b.room))
             .and_then(|b| wire(kind, key, b)),
         Kind::ReadPosition => state
-            .read_positions
+            .read_positions()
             .get(key)
             .filter(|r| !hidden.has_key(state, &r.room))
             .and_then(|r| wire(kind, key, r)),
@@ -259,21 +259,24 @@ pub fn record(state: &State, kind: Kind, key: &str, hidden: &HiddenRooms) -> Opt
 #[must_use]
 pub fn records(state: &State, hidden: &HiddenRooms) -> Vec<WireRecord> {
     let keys = |kind: Kind, keys: Vec<Key>| keys.into_iter().map(move |key| (kind, key));
-    let all = keys(Kind::Room, state.rooms.keys().cloned().collect())
+    let all = keys(Kind::Room, state.rooms().keys().cloned().collect())
         .chain(keys(
             Kind::SystemChat,
             state.system_chat.iter().map(|c| c.key.clone()).collect(),
         ))
-        .chain(keys(Kind::Person, state.people.keys().cloned().collect()))
-        .chain(keys(Kind::Client, state.clients.keys().cloned().collect()))
+        .chain(keys(Kind::Person, state.people().keys().cloned().collect()))
+        .chain(keys(
+            Kind::Client,
+            state.clients().keys().cloned().collect(),
+        ))
         .chain(keys(
             Kind::Message,
-            state.messages.keys().cloned().collect(),
+            state.messages().keys().cloned().collect(),
         ))
-        .chain(keys(Kind::Ban, state.bans.keys().cloned().collect()))
+        .chain(keys(Kind::Ban, state.bans().keys().cloned().collect()))
         .chain(keys(
             Kind::ReadPosition,
-            state.read_positions.keys().cloned().collect(),
+            state.read_positions().keys().cloned().collect(),
         ))
         .chain(keys(
             Kind::Invite,
@@ -337,19 +340,19 @@ pub fn change(state: &State, change: &Change, hidden: &HiddenRooms) -> Projected
 fn is_hidden(state: &State, kind: Kind, key: &str, hidden: &HiddenRooms) -> bool {
     match kind {
         Kind::Room => state
-            .rooms
+            .rooms()
             .get(key)
             .is_some_and(|r| hidden.contains(&r.uri)),
         Kind::Message => state
-            .messages
+            .messages()
             .get(key)
             .is_some_and(|m| hidden.has_key(state, &m.room)),
         Kind::Ban => state
-            .bans
+            .bans()
             .get(key)
             .is_some_and(|b| hidden.has_key(state, &b.room)),
         Kind::ReadPosition => state
-            .read_positions
+            .read_positions()
             .get(key)
             .is_some_and(|r| hidden.has_key(state, &r.room)),
         Kind::Invite => state.invites.iter().any(|i| {
@@ -395,12 +398,8 @@ mod tests {
     #[test]
     fn ext_is_stripped_and_a_hidden_room_projects_as_hidden() {
         let mut state = State::new("mimi://a.example/u/alice");
-        state
-            .rooms
-            .insert("R1".into(), room("R1", "mimi://a.example/r/one"));
-        state
-            .rooms
-            .insert("R2".into(), room("R2", "mimi://a.example/r/self"));
+        state.insert_room(room("R1", "mimi://a.example/r/one"));
+        state.insert_room(room("R2", "mimi://a.example/r/self"));
         let hidden = HiddenRooms::new(["mimi://a.example/r/self".to_owned()]);
 
         let all = records(&state, &hidden);

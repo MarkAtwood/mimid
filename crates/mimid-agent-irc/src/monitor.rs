@@ -376,7 +376,7 @@ impl Session {
         let state = self.shared.store.state();
         let count = state
             .person_of_user(&who.uri)
-            .and_then(|key| state.people.get(key))
+            .and_then(|key| state.people().get(key))
             .and_then(|person| person.clients)?;
         drop(state);
         (count > 0).then(|| who.mask())

@@ -36,18 +36,21 @@ async fn alices_message(store: &Arc<Store>) -> (String, String) {
     common::until_store("alice's message to reach bob's store", store, |store| {
         store
             .state()
-            .messages
+            .messages()
             .values()
             .any(|m| m.sender == Sender::User(ALICE.to_owned()))
     })
     .await;
     let state = store.state();
     let message = state
-        .messages
+        .messages()
         .values()
         .find(|m| m.sender == Sender::User(ALICE.to_owned()))
         .expect("it was there a moment ago");
-    (state.rooms[&message.room].uri.clone(), message.body.clone())
+    (
+        state.rooms()[&message.room].uri.clone(),
+        message.body.clone(),
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

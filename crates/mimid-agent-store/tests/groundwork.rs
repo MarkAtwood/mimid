@@ -217,7 +217,7 @@ async fn alice_and_bob(dir: &Path) -> (Agent, Store, String, String, common::Cha
 fn key_of(store: &Store, body: &str) -> Option<String> {
     store
         .state()
-        .messages
+        .messages()
         .values()
         .find(|m| m.body == body)
         .map(|m| m.key.clone())
@@ -276,11 +276,11 @@ async fn replies_are_sent_kept_and_edited_with_their_target() {
     }
     until_store(&bob, &changes, |s| key_of(s, "re unknown").is_some()).await;
     let re_key = key_of(&bob, "re").unwrap();
-    let re = bob.state().messages[&re_key].clone();
+    let re = bob.state().messages()[&re_key].clone();
     assert_eq!(re.in_reply_to, Some(Reply::Message(target)));
     assert_eq!(re.in_reply_to_id, Some(Octets(first.message_id.0)));
     let other_key = key_of(&bob, "re unknown").unwrap();
-    let other = bob.state().messages[&other_key].clone();
+    let other = bob.state().messages()[&other_key].clone();
     let mut reference = [0u8; 10];
     reference.copy_from_slice(&content_id[1..11]);
     assert_eq!(other.in_reply_to, Some(Reply::Reference(Octets(reference))));
@@ -393,7 +393,7 @@ async fn a_reply_stays_in_its_targets_topic() {
     until_store(&bob, &changes, |s| key_of(s, "in plans").is_some()).await;
     let target = key_of(&bob, "in plans").unwrap();
     assert_eq!(
-        bob.state().messages[&target].topic_id.as_deref(),
+        bob.state().messages()[&target].topic_id.as_deref(),
         Some("plans")
     );
 
@@ -460,7 +460,7 @@ async fn a_reply_stays_in_its_targets_topic() {
 
     // A topic that would not map back to itself is refused, and nothing
     // is sent or kept.
-    let before = bob.state().messages.len();
+    let before = bob.state().messages().len();
     for bad in [String::new(), "a".repeat(256)] {
         let mut options = SendOptions::new();
         options.topic = Topic::Id(bad);
@@ -469,12 +469,12 @@ async fn a_reply_stays_in_its_targets_topic() {
             .await;
         assert!(refused.is_err(), "{refused:?}");
     }
-    assert_eq!(bob.state().messages.len(), before);
+    assert_eq!(bob.state().messages().len(), before);
 }
 
 /// The reactions of message `key` in `store`, added up.
 fn counts(store: &Store, key: &str) -> Vec<(String, Vec<String>)> {
-    store.state().messages[key].reaction_counts()
+    store.state().messages()[key].reaction_counts()
 }
 
 /// Sends `reactions` as one mimi-content-10 §5.3 reaction message from
@@ -557,7 +557,7 @@ async fn reactions_are_sent_kept_added_up_and_taken_back() {
         .await
         .unwrap();
     until_store(&bob, &changes, |s| {
-        s.state().messages[&target].reactions.len() == 3
+        s.state().messages()[&target].reactions.len() == 3
     })
     .await;
     assert_eq!(
@@ -601,7 +601,7 @@ async fn reactions_are_sent_kept_added_up_and_taken_back() {
         mimi_content::Part::Null
     ));
     // Only the user's own reaction can be taken back.
-    let alices = bob.state().messages[&target].reactions[0].key.clone();
+    let alices = bob.state().messages()[&target].reactions[0].key.clone();
     assert!(bob.unreact(&target, &alices).await.is_err());
 
     // A reaction to a message bob never stored is not kept; a reaction
@@ -683,7 +683,7 @@ async fn a_members_reaction_cap_leaves_the_other_members_reactions() {
 
     send_reaction_parts(&mut alice, ALICE, &room, first.message_id, &vec!["A"; cap]).await;
     until_store(&bob, &changes, |s| {
-        s.state().messages[&target]
+        s.state().messages()[&target]
             .reactions
             .iter()
             .filter(|r| r.sender == ALICE)
@@ -694,7 +694,7 @@ async fn a_members_reaction_cap_leaves_the_other_members_reactions() {
 
     send_reaction_parts(&mut bob2, BOB, &room, first.message_id, &vec!["B"; cap]).await;
     until_store(&bob, &changes, |s| {
-        s.state().messages[&target]
+        s.state().messages()[&target]
             .reactions
             .iter()
             .filter(|r| r.sender == BOB)
@@ -703,7 +703,7 @@ async fn a_members_reaction_cap_leaves_the_other_members_reactions() {
     })
     .await;
     assert_eq!(
-        bob.state().messages[&target].reactions.len(),
+        bob.state().messages()[&target].reactions.len(),
         2 * cap,
         "two members, each at their own cap"
     );
@@ -730,7 +730,7 @@ async fn a_members_reaction_cap_leaves_the_other_members_reactions() {
             ("B".to_owned(), vec![BOB.to_owned()]),
         ]
     );
-    assert_eq!(bob.state().messages[&target].reactions.len(), 2 * cap);
+    assert_eq!(bob.state().messages()[&target].reactions.len(), 2 * cap);
 }
 
 /// Oracle: mimi-content-10 §4.1, "Even if the original message was
@@ -782,7 +782,7 @@ async fn replies_and_reactions_name_the_latest_version() {
         until_message(&mut agent, &changes, |m| m.content.replaces.is_some()).await;
     }
     until_store(bob, &changes, |s| key_of(s, "final").is_some()).await;
-    let record = bob.state().messages[&target].clone();
+    let record = bob.state().messages()[&target].clone();
     assert_eq!(record.mimi_id, Some(Octets(first.message_id.0)));
     assert_eq!(record.aliases, [Octets(edit.message_id.0)]);
     assert_eq!(record.latest_mimi_id(), Some(Octets(edit.message_id.0)));
@@ -842,7 +842,7 @@ async fn replies_and_reactions_name_the_latest_version() {
     until_store(bob, &changes, |s| key_of(s, "to v2").is_some()).await;
     for text in ["to v1", "to v2"] {
         let key = key_of(bob, text).unwrap();
-        let message = bob.state().messages[&key].clone();
+        let message = bob.state().messages()[&key].clone();
         assert_eq!(message.in_reply_to, Some(Reply::Message(target.clone())));
     }
 
@@ -855,14 +855,14 @@ async fn replies_and_reactions_name_the_latest_version() {
     let mut v2 = [0u8; 10];
     v2.copy_from_slice(&edit.message_id.0[1..11]);
     let agreed_key = key_of(carol, "agreed").unwrap();
-    let agreed = carol.state().messages[&agreed_key].clone();
+    let agreed = carol.state().messages()[&agreed_key].clone();
     assert_eq!(agreed.in_reply_to_id, Some(Octets(edit.message_id.0)));
     assert_eq!(agreed.in_reply_to, Some(Reply::Reference(Octets(v2))));
     let to_v1_key = key_of(carol, "to v1").unwrap();
-    let to_v1 = carol.state().messages[&to_v1_key].clone();
+    let to_v1 = carol.state().messages()[&to_v1_key].clone();
     assert_eq!(to_v1.in_reply_to, Some(Reply::Message(carols.clone())));
-    assert!(carol.state().messages[&carols].reactions.is_empty());
-    assert_eq!(carol.state().messages[&carols].body, "draft");
+    assert!(carol.state().messages()[&carols].reactions.is_empty());
+    assert_eq!(carol.state().messages()[&carols].body, "draft");
 }
 
 /// The `mimid-on-behalf-of` value of docs/design/marmot-bridge.md §3.2,
@@ -898,7 +898,7 @@ async fn extensions_are_kept_sent_and_edited() {
         .unwrap();
     until_store(&bob, &changes, |s| key_of(s, "relayed").is_some()).await;
     let key = key_of(&bob, "relayed").unwrap();
-    let relayed = bob.state().messages[&key].clone();
+    let relayed = bob.state().messages()[&key].clone();
     let names: Vec<&ExtensionName> = relayed.extensions.iter().map(|e| &e.name).collect();
     assert_eq!(
         names,
@@ -957,7 +957,7 @@ async fn extensions_are_kept_sent_and_edited() {
 async fn one_to_one_rooms_are_made_once_and_recognised() {
     let dir = tempfile::tempdir().unwrap();
     let (mut alice, bob, _, lobby, changes) = alice_and_bob(dir.path()).await;
-    assert!(!bob.state().rooms[&lobby].direct, "an ordinary room");
+    assert!(!bob.state().rooms()[&lobby].direct, "an ordinary room");
     assert_eq!(bob.direct_room(ALICE), None);
 
     let (made, new) = bob.open_direct(bob.new_key(), ALICE).await.unwrap();
@@ -1008,7 +1008,7 @@ async fn one_to_one_rooms_are_made_once_and_recognised() {
     alice.invite(&theirs, BOB).await.unwrap();
     until_store(&bob, &changes, |s| s.state().room_of_uri(&theirs).is_some()).await;
     let key = bob.state().room_of_uri(&theirs).cloned().unwrap();
-    assert!(!bob.state().rooms[&key].direct);
+    assert!(!bob.state().rooms()[&key].direct);
     assert_eq!(bob.direct_room(ALICE), Some(made.key.clone()));
 }
 
@@ -1086,7 +1086,7 @@ async fn open_direct_does_not_host_a_second_room_over_a_sync() {
     assert_eq!(bob.direct_room(ALICE), Some(room.key.clone()));
     let directs: Vec<String> = bob
         .state()
-        .rooms
+        .rooms()
         .values()
         .filter(|r| r.direct)
         .map(|r| r.uri.clone())
@@ -1149,7 +1149,7 @@ async fn open_direct_finds_an_accepted_room_the_records_do_not_have() {
     assert_eq!(bob.direct_room(ALICE), Some(room.key.clone()));
     let directs: Vec<String> = bob
         .state()
-        .rooms
+        .rooms()
         .values()
         .filter(|r| r.direct)
         .map(|r| r.uri.clone())
@@ -1274,7 +1274,7 @@ async fn a_full_invite_list_keeps_the_invite_of_someone_once_shared_a_room_with(
         let state = s.state();
         state
             .room_of_uri(&past)
-            .is_some_and(|key| state.rooms[key].status == RoomStatus::Left)
+            .is_some_and(|key| state.rooms()[key].status == RoomStatus::Left)
     })
     .await;
     assert!(
@@ -1534,7 +1534,7 @@ async fn open_direct_adopts_a_one_to_one_room_deleted_here() {
     assert!(key_of(&bob, "before").is_none(), "it comes back empty");
     let directs: Vec<String> = bob
         .state()
-        .rooms
+        .rooms()
         .values()
         .filter(|r| r.direct)
         .map(|r| r.uri.clone())
@@ -1661,7 +1661,7 @@ async fn history_pages_in_hub_order() {
         .unwrap();
     until_store(&bob, &changes, |s| {
         s.state()
-            .messages
+            .messages()
             .values()
             .any(|m| m.deleted.is_some_and(|d| d.for_all))
     })
@@ -2250,7 +2250,7 @@ async fn a_hidden_direct_room_comes_back_with_its_next_message() {
     let seq = bob.last_seq();
     let hidden = bob.hide_room(&direct.key).await.unwrap();
     assert_eq!(hidden.removed.room.uri, direct.uri);
-    assert!(!bob.state().rooms.contains_key(&direct.key));
+    assert!(!bob.state().rooms().contains_key(&direct.key));
     assert!(key_of(&bob, "before").is_none(), "its messages go");
     assert_eq!(bob.direct_room(ALICE), None);
     // Drain: sync until one makes no difference, so "no sync brings it
@@ -2286,11 +2286,11 @@ async fn a_hidden_direct_room_comes_back_with_its_next_message() {
     until_store(&bob, &changes, |s| key_of(s, "after").is_some()).await;
     let back = bob.state().room_of_uri(&direct.uri).cloned().unwrap();
     assert_ne!(back, direct.key, "a new record");
-    assert!(bob.state().rooms[&back].direct);
+    assert!(bob.state().rooms()[&back].direct);
     assert_eq!(bob.direct_room(ALICE), Some(back.clone()));
     let bodies: Vec<String> = bob
         .state()
-        .messages
+        .messages()
         .values()
         .filter(|m| m.room == back)
         .map(|m| m.body.clone())
@@ -2349,7 +2349,7 @@ async fn a_one_to_one_room_cannot_be_left() {
     );
     bob.sync().await.unwrap();
     assert_eq!(
-        bob.state().rooms[&direct.key].status,
+        bob.state().rooms()[&direct.key].status,
         mimid_agent_store::record::RoomStatus::Active
     );
     assert!(
@@ -2386,7 +2386,7 @@ async fn a_one_to_one_room_cannot_be_left() {
     let key = bob.state().room_of_uri(&alone).cloned().unwrap();
     bob.leave(&key).await.unwrap();
     assert_eq!(
-        bob.state().rooms[&key].status,
+        bob.state().rooms()[&key].status,
         mimid_agent_store::record::RoomStatus::Leaving
     );
 }
@@ -2423,7 +2423,7 @@ async fn removing_all_ones_clients_keeps_one_a_participant() {
             mimid_agent_store::action::Outcome::Accepted
         );
         assert_eq!(
-            bob.state().rooms[&key].status,
+            bob.state().rooms()[&key].status,
             mimid_agent_store::record::RoomStatus::Leaving
         );
         bob.save().await.unwrap();
@@ -2449,7 +2449,7 @@ async fn removing_all_ones_clients_keeps_one_a_participant() {
             }
         }
         until_store(&bob, &changes, |s| {
-            s.state().rooms[&key].status == mimid_agent_store::record::RoomStatus::Left
+            s.state().rooms()[&key].status == mimid_agent_store::record::RoomStatus::Left
         })
         .await;
         let mut participants = alice.participants(&uri).unwrap();
@@ -2462,7 +2462,7 @@ async fn removing_all_ones_clients_keeps_one_a_participant() {
         // The next sync does not bring it back.
         bob.sync().await.unwrap();
         assert_eq!(
-            bob.state().rooms[&key].status,
+            bob.state().rooms()[&key].status,
             mimid_agent_store::record::RoomStatus::Left
         );
         assert!(
@@ -2482,7 +2482,7 @@ async fn removing_all_ones_clients_keeps_one_a_participant() {
 fn clients_of(store: &Store, user: &str) -> Option<u32> {
     let state = store.state();
     let key = state.person_of_user(user)?;
-    state.people.get(key)?.clients
+    state.people().get(key)?.clients
 }
 
 /// Oracle: `Agent::clients` of the room, which is the MLS group's leaves,
@@ -2864,7 +2864,7 @@ async fn a_received_text_past_the_limit_is_a_stub_and_one_notice() {
     let state = bob.state();
     let in_room = |m: &&mimid_agent_store::record::Message| m.room == room_key;
     let from_alice: Vec<_> = state
-        .messages
+        .messages()
         .values()
         .filter(in_room)
         .filter(|m| m.sender == Sender::User(ALICE.to_owned()))
@@ -2890,7 +2890,7 @@ async fn a_received_text_past_the_limit_is_a_stub_and_one_notice() {
     assert_eq!(edited.edit_history[0].body, "short");
 
     let notices: Vec<_> = state
-        .messages
+        .messages()
         .values()
         .filter(in_room)
         .filter(|m| m.sender == Sender::Agent)
@@ -2967,7 +2967,7 @@ async fn a_removal_and_new_invite_read_in_one_sync_leave_the_room_as_it_is_now()
     wanted.sort();
     assert_eq!(wanted, [ALICE, BOB, CAROL]);
     let state = bob.state();
-    let record = &state.rooms[&key];
+    let record = &state.rooms()[&key];
     assert_eq!(record.status, mimid_agent_store::record::RoomStatus::Active);
     let mut participants: Vec<&str> = record
         .participants
@@ -3091,8 +3091,8 @@ async fn a_forged_sender_uri_leaves_no_message_record() {
         "{problems:?}"
     );
     let state = bob.state();
-    assert_eq!(state.messages.len(), 1, "{:?}", state.messages.keys());
-    let message = state.messages.values().next().unwrap();
+    assert_eq!(state.messages().len(), 1, "{:?}", state.messages().keys());
+    let message = state.messages().values().next().unwrap();
     assert_eq!(message.body, "good");
     assert_eq!(message.sender, Sender::User(CAROL.to_owned()));
     assert_eq!(message.mimi_id, Some(Octets(good.message_id.0)));
@@ -3316,7 +3316,7 @@ fn raw_media_reaction(
 fn reply_to(store: &Store, target: &str) -> Option<String> {
     store
         .state()
-        .messages
+        .messages()
         .values()
         .find(|message| {
             message.key != target && message.in_reply_to == Some(Reply::Message(target.to_owned()))
@@ -3349,7 +3349,7 @@ async fn an_inline_media_reaction_is_a_reply_with_a_blob() {
         watch.again("bob stores the inline media reaction").await;
     };
     let state = bob.state();
-    let reply = &state.messages[&key];
+    let reply = &state.messages()[&key];
     assert_eq!(reply.in_reply_to, Some(Reply::Message(target.key.clone())));
     assert!(reply.body.is_empty());
     assert_eq!(reply.attachments.len(), 1, "{reply:?}");
@@ -3365,7 +3365,7 @@ async fn an_inline_media_reaction_is_a_reply_with_a_blob() {
         .unwrap();
     assert_eq!(stored, bytes);
     assert!(
-        state.messages[&target.key].reactions.is_empty(),
+        state.messages()[&target.key].reactions.is_empty(),
         "a media reaction is a reply, not a Reaction"
     );
 }
@@ -3419,7 +3419,7 @@ async fn an_inline_media_reaction_with_text_keeps_the_text_and_the_blob() {
         watch.again("bob stores the media reaction with text").await;
     };
     let state = bob.state();
-    let reply = &state.messages[&key];
+    let reply = &state.messages()[&key];
     assert_eq!(reply.body, "look");
     assert_eq!(reply.attachments.len(), 1, "{reply:?}");
     assert_eq!(reply.attachments[0].media_type, "image/png");
@@ -3431,7 +3431,7 @@ async fn an_inline_media_reaction_with_text_keeps_the_text_and_the_blob() {
             .unwrap(),
         bytes
     );
-    assert!(state.messages[&target.key].reactions.is_empty());
+    assert!(state.messages()[&target.key].reactions.is_empty());
 }
 
 #[tokio::test]
@@ -3457,7 +3457,7 @@ async fn an_inline_media_reaction_with_a_bad_media_type_uses_the_fallback() {
     };
     let state = bob.state();
     assert_eq!(
-        state.messages[&key].attachments[0].media_type,
+        state.messages()[&key].attachments[0].media_type,
         "application/octet-stream"
     );
 }
@@ -3489,9 +3489,9 @@ async fn an_inline_media_reaction_without_a_blob_store_is_a_problem_not_a_panic(
         "{problems:?}"
     );
     let state = bob.state();
-    assert!(state.messages[&key].attachments.is_empty());
-    assert!(state.messages[&key].body.is_empty());
-    assert!(state.messages[&target.key].reactions.is_empty());
+    assert!(state.messages()[&key].attachments.is_empty());
+    assert!(state.messages()[&key].body.is_empty());
+    assert!(state.messages()[&target.key].reactions.is_empty());
 }
 
 #[tokio::test]
@@ -3533,7 +3533,7 @@ async fn an_external_media_reaction_uses_the_attachment_fetch_path() {
         watch.again("bob fetches the external media reaction").await;
     };
     let state = bob.state();
-    let reply = &state.messages[&key];
+    let reply = &state.messages()[&key];
     assert_eq!(reply.body, "look");
     assert_eq!(reply.attachments.len(), 1, "no inline duplicate: {reply:?}");
     let attachment = &reply.attachments[0];
@@ -3546,7 +3546,7 @@ async fn an_external_media_reaction_uses_the_attachment_fetch_path() {
         .unwrap()
         .unwrap();
     assert_eq!(stored, bytes);
-    assert!(state.messages[&target.key].reactions.is_empty());
+    assert!(state.messages()[&target.key].reactions.is_empty());
 }
 
 /// A batch of invites whose targets have not consented continues through
@@ -3810,7 +3810,7 @@ async fn a_consent_pending_direct_room_is_found_and_retried_after_restart() {
     assert_eq!(
         alice
             .state()
-            .rooms
+            .rooms()
             .values()
             .filter(|room| room.direct)
             .count(),
@@ -3840,7 +3840,7 @@ async fn a_consent_pending_direct_room_is_found_and_retried_after_restart() {
     assert_eq!(
         alice
             .state()
-            .rooms
+            .rooms()
             .get(&room.key)
             .and_then(|room| room.pending_direct_peer.as_deref()),
         Some(BOB),
@@ -3859,7 +3859,7 @@ async fn a_consent_pending_direct_room_is_found_and_retried_after_restart() {
     assert_eq!(
         alice
             .state()
-            .rooms
+            .rooms()
             .get(&room.key)
             .and_then(|room| room.pending_direct_peer.as_deref()),
         None,
@@ -3878,7 +3878,7 @@ async fn a_consent_pending_direct_room_is_found_and_retried_after_restart() {
     assert_eq!(
         alice
             .state()
-            .rooms
+            .rooms()
             .values()
             .filter(|room| room.direct)
             .count(),

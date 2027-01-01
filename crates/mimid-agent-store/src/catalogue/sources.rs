@@ -191,7 +191,7 @@ impl Store {
                 let state = self.state();
                 let record = state
                     .room_of_uri(&uri)
-                    .and_then(|key| state.rooms.get(key))
+                    .and_then(|key| state.rooms().get(key))
                     .map(|r| (r.name.clone(), r.subject.clone()));
                 let held = state
                     .catalogue

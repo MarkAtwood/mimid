@@ -156,7 +156,7 @@ async fn bob_reads_and_alice_sees_his_delivery_receipt() {
     let first = bob
         .store
         .state()
-        .messages
+        .messages()
         .values()
         .find(|message| message.body == "read me")
         .map(|message| message.key.clone())
@@ -229,9 +229,9 @@ async fn an_own_client_read_sets_jmap_read_at_with_share_reads_off() {
         )
         .await;
     let seen = message(&b, &bob.store, &chat_b, "read elsewhere").await;
-    let room_uri = bob.store.state().rooms[&chat_b].uri.clone();
+    let room_uri = bob.store.state().rooms()[&chat_b].uri.clone();
     let mimi_id = MessageId(
-        bob.store.state().messages[seen["id"].as_str().unwrap()]
+        bob.store.state().messages()[seen["id"].as_str().unwrap()]
             .mimi_id
             .unwrap()
             .0,

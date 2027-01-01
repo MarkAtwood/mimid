@@ -277,13 +277,13 @@ fn json_of<T: Serialize>(value: &T) -> Result<Value, String> {
 fn seeds(render: &Render<'_>, now: &UTCDate) -> Vec<(&'static str, String, Seed)> {
     let state = render.state;
     let mut out = Vec::new();
-    for p in state.people.values() {
+    for p in state.people().values() {
         let person = || render.person(p);
         let fresh = || render.person(p).map(Value::Object);
         let object = seed::<ChatContact>(&p.ext, person, fresh);
         out.push((ChatContact::TYPE_NAME, p.key.clone(), object));
     }
-    for r in state.rooms.values() {
+    for r in state.rooms().values() {
         // A call's own room is not a conversation
         // (Render::is_call_room): its JMAP object is a VTCCall, derived
         // from the room (Render::new_call), not a Chat.
@@ -312,15 +312,15 @@ fn seeds(render: &Render<'_>, now: &UTCDate) -> Vec<(&'static str, String, Seed)
         let object = seed::<Chat>(&chat.ext, rendered, fresh);
         out.push((Chat::TYPE_NAME, chat.key.clone(), object));
     }
-    for b in state.bans.values() {
+    for b in state.bans().values() {
         let fresh = || json_of(&render.new_ban(b, now.clone()));
         let object = seed::<ChatBan>(&b.ext, || render.ban(b), fresh);
         out.push((ChatBan::TYPE_NAME, b.key.clone(), object));
     }
-    for m in state.messages.values() {
+    for m in state.messages().values() {
         // A Message of a room that has no Chat has nowhere to be.
         if state
-            .rooms
+            .rooms()
             .get(&m.room)
             .is_some_and(crate::render::Render::is_call_room)
         {
@@ -338,7 +338,7 @@ fn seeds(render: &Render<'_>, now: &UTCDate) -> Vec<(&'static str, String, Seed)
         };
         out.push((Message::TYPE_NAME, m.key.clone(), object));
     }
-    for r in state.read_positions.values() {
+    for r in state.read_positions().values() {
         let position = || render.read_position(r);
         let fresh = || render.read_position(r).map(Value::Object);
         let object = seed::<ReadPosition>(&r.ext, position, fresh);
@@ -534,13 +534,13 @@ impl Frontend for JmapExt {
     fn named_blobs(&self, state: &State) -> BTreeSet<String> {
         let mut ids = BTreeSet::new();
         let exts = state
-            .people
+            .people()
             .values()
             .map(|r| &r.ext)
-            .chain(state.rooms.values().map(|r| &r.ext))
-            .chain(state.bans.values().map(|r| &r.ext))
-            .chain(state.messages.values().map(|r| &r.ext))
-            .chain(state.read_positions.values().map(|r| &r.ext))
+            .chain(state.rooms().values().map(|r| &r.ext))
+            .chain(state.bans().values().map(|r| &r.ext))
+            .chain(state.messages().values().map(|r| &r.ext))
+            .chain(state.read_positions().values().map(|r| &r.ext))
             .chain(state.system_chat.iter().map(|c| &c.ext))
             .chain(std::iter::once(&state.ext));
         for ext in exts {
@@ -647,13 +647,13 @@ impl JmapExt {
                 .keys()
                 .filter(|id| match type_name {
                     "ChatContact" => {
-                        !state.people.contains_key(*id)
+                        !state.people().contains_key(*id)
                             && state.system_chat.as_ref().is_none_or(|c| c.contact != **id)
                     }
-                    "Chat" => !state.rooms.contains_key(*id) && !state.is_system_chat(id),
-                    "ChatBan" => !state.bans.contains_key(*id),
-                    "Message" => !state.messages.contains_key(*id),
-                    _ => !state.read_positions.contains_key(*id),
+                    "Chat" => !state.rooms().contains_key(*id) && !state.is_system_chat(id),
+                    "ChatBan" => !state.bans().contains_key(*id),
+                    "Message" => !state.messages().contains_key(*id),
+                    _ => !state.read_positions().contains_key(*id),
                 })
                 .count();
             if unheld > 0 {
@@ -675,7 +675,7 @@ impl JmapExt {
                 user: &self.user,
             };
             let people: Vec<_> = state
-                .people
+                .people()
                 .values()
                 .map(|p| {
                     let o = of(ChatContact::TYPE_NAME, &p.key);
@@ -686,7 +686,7 @@ impl JmapExt {
                 })
                 .collect();
             let rooms: Vec<_> = state
-                .rooms
+                .rooms()
                 .values()
                 .map(|r| {
                     let o = of(Chat::TYPE_NAME, &r.key);
@@ -694,7 +694,7 @@ impl JmapExt {
                 })
                 .collect();
             let bans: Vec<_> = state
-                .bans
+                .bans()
                 .values()
                 .map(|b| {
                     let o = of(ChatBan::TYPE_NAME, &b.key);
@@ -705,7 +705,7 @@ impl JmapExt {
                 })
                 .collect();
             let messages: Vec<_> = state
-                .messages
+                .messages()
                 .values()
                 .map(|m| {
                     let o = of(Message::TYPE_NAME, &m.key);
@@ -716,7 +716,7 @@ impl JmapExt {
                 })
                 .collect();
             let positions: Vec<_> = state
-                .read_positions
+                .read_positions()
                 .values()
                 .map(|r| {
                     let o = of(ReadPosition::TYPE_NAME, &r.key);
@@ -745,27 +745,27 @@ impl JmapExt {
             );
         }
         for (key, ext) in people {
-            if let Some(r) = state.people.get_mut(&key) {
+            if let Some(r) = state.person_mut(&key) {
                 set_ext(&mut r.ext, ext);
             }
         }
         for (key, ext) in rooms {
-            if let Some(r) = state.rooms.get_mut(&key) {
+            if let Some(r) = state.room_mut(&key) {
                 set_ext(&mut r.ext, ext);
             }
         }
         for (key, ext) in bans {
-            if let Some(r) = state.bans.get_mut(&key) {
+            if let Some(r) = state.ban_mut(&key) {
                 set_ext(&mut r.ext, ext);
             }
         }
         for (key, ext) in messages {
-            if let Some(r) = state.messages.get_mut(&key) {
+            if let Some(r) = state.message_mut(&key) {
                 set_ext(&mut r.ext, ext);
             }
         }
         for (key, ext) in positions {
-            if let Some(r) = state.read_positions.get_mut(&key) {
+            if let Some(r) = state.read_position_mut(&key) {
                 set_ext(&mut r.ext, ext);
             }
         }

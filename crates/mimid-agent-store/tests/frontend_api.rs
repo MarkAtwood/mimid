@@ -323,25 +323,24 @@ async fn the_projection_has_no_ext_and_no_self_room() {
     let self_read = "SELF-READ".to_owned();
     {
         let mut state = store.state();
-        let room = state.rooms.get_mut(&room_key).unwrap();
+        let room = state.room_mut(&room_key).unwrap();
         room.ext.insert("irc".to_owned(), ext.clone());
-        let message = state.messages.get_mut(&message_key).unwrap();
+        let message = state.message_mut(&message_key).unwrap();
         message.ext.insert("irc".to_owned(), ext.clone());
         // The self room's records, injected.
-        let mut hidden_room = state.rooms[&room_key].clone();
+        let mut hidden_room = state.rooms()[&room_key].clone();
         hidden_room.key = self_key.clone();
         hidden_room.uri = self_room.clone();
-        state.rooms.insert(self_key.clone(), hidden_room);
-        let mut hidden_message = state.messages[&message_key].clone();
+        state.insert_room(hidden_room);
+        let mut hidden_message = state.messages()[&message_key].clone();
         hidden_message.key = self_message.clone();
         hidden_message.room = self_key.clone();
-        state.messages.insert(self_message.clone(), hidden_message);
+        state.insert_message(hidden_message);
     }
     let _position = store.set_read_position(self_read.clone(), self_key.clone(), None, Some(1));
     store
         .state()
-        .read_positions
-        .get_mut(&self_read)
+        .read_position_mut(&self_read)
         .unwrap()
         .ext
         .insert("irc".to_owned(), ext.clone());
@@ -367,7 +366,7 @@ async fn the_projection_has_no_ext_and_no_self_room() {
         );
     }
     // What the in-process records keep is untouched.
-    assert_eq!(state.rooms[&room_key].ext["irc"], ext);
+    assert_eq!(state.rooms()[&room_key].ext["irc"], ext);
 
     // The changes of the self room's records are sent as nothing.
     for change in [
@@ -566,7 +565,7 @@ async fn the_socket_service_turns_a_msgid_back_into_its_message() {
         .unwrap();
     let id = hex::encode(sent.mimi_id.expect("a sent message has its ID").0);
     let version = hex::encode(edited.aliases.last().expect("the edit's version").0);
-    let uri = store.state().rooms[&room_key].uri.clone();
+    let uri = store.state().rooms()[&room_key].uri.clone();
     let accepted = mimid_agent_store::service::shown_time(sent.accepted_at);
     let run = |text: String| {
         let store = Arc::clone(&store);

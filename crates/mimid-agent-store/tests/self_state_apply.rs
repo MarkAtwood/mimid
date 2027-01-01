@@ -179,7 +179,7 @@ fn forget(user: &str) -> Op {
 fn person(store: &Store, user: &str) -> Option<(Option<String>, bool)> {
     store
         .state()
-        .people
+        .people()
         .values()
         .find(|p| p.user == user)
         .map(|p| (p.display_name.clone(), p.blocked))
@@ -429,7 +429,7 @@ async fn a_full_table_refusing_a_key_raises_a_notice() {
     assert_eq!(merged.refused_full, 1);
     let notices: Vec<NoticeKind> = store
         .state()
-        .messages
+        .messages()
         .values()
         .filter_map(|m| m.notice.clone())
         .collect();
@@ -437,7 +437,7 @@ async fn a_full_table_refusing_a_key_raises_a_notice() {
     let chat = store.system_chat().expect("an account-level notice");
     let text = store
         .state()
-        .messages
+        .messages()
         .values()
         .find(|m| m.room == chat.key)
         .map(|m| m.body.clone())

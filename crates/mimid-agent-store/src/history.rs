@@ -117,7 +117,7 @@ pub fn page(
     let limit = limit.min(MAX_HISTORY_PAGE);
     // The system Chat has a history too, though it is no room (bead
     // mimid-7n7n.28, step 2).
-    let record = state.rooms.get(room);
+    let record = state.rooms().get(room);
     if record.is_none() && !state.is_system_chat(room) {
         return Err(ActionError::NoSuchRoom(room.to_owned()));
     }
@@ -137,7 +137,7 @@ pub fn page(
         Point::Edge => None,
         Point::Message(key) => {
             let at = state
-                .messages
+                .messages()
                 .get(key)
                 .filter(|m| m.room == room && shown(m))
                 .ok_or_else(|| ActionError::NoSuchMessage(key.clone()))?;

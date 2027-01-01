@@ -212,7 +212,7 @@ async fn join_own_room(second: &mut Agent, room: &str, changes: &common::Changes
 fn message(store: &Store, body: &str) -> Option<Message> {
     store
         .state()
-        .messages
+        .messages()
         .values()
         .find(|m| m.body == body && m.notice.is_none())
         .cloned()
@@ -246,7 +246,7 @@ const SYSTEM: &str = "the system Chat";
 fn notices(store: &Store, which: fn(&NoticeKind) -> bool) -> Vec<(String, NoticeKind, String)> {
     let state = store.state();
     state
-        .messages
+        .messages()
         .values()
         .filter_map(|m| {
             let kind = m.notice.as_ref().filter(|k| which(k))?;
@@ -254,7 +254,7 @@ fn notices(store: &Store, which: fn(&NoticeKind) -> bool) -> Vec<(String, Notice
             let place = if state.is_system_chat(&m.room) {
                 SYSTEM.to_owned()
             } else {
-                state.rooms[&m.room].uri.clone()
+                state.rooms()[&m.room].uri.clone()
             };
             Some((place, kind.clone(), m.body.clone()))
         })
@@ -292,13 +292,13 @@ async fn a_verified_persons_new_basic_device_is_unverified_and_snapshots_stay() 
     let (_direct, made) = bob.open_direct(bob.new_key(), ALICE).await.unwrap();
     assert!(made);
     until_store(&bob, &changes, |s| {
-        s.state().clients.contains_key(&key_of(&a1))
+        s.state().clients().contains_key(&key_of(&a1))
     })
     .await;
     let seq = bob.last_seq();
     assert!(bob.verify_client(&key_of(&a1)).await.unwrap());
     assert!(!bob.verify_client(&key_of(&a1)).await.unwrap(), "once");
-    let record = bob.state().clients[&key_of(&a1)].clone();
+    let record = bob.state().clients()[&key_of(&a1)].clone();
     assert!(record.verified_at.is_some());
     bob.save().await.unwrap();
     let published: Vec<Change> = bob
@@ -346,7 +346,7 @@ async fn a_verified_persons_new_basic_device_is_unverified_and_snapshots_stay() 
     assert!(third.sender_trust.unwrap().is_marked());
 
     until_store(&bob, &changes, |s| {
-        s.state().clients.contains_key(&key_of(&a2))
+        s.state().clients().contains_key(&key_of(&a2))
     })
     .await;
     assert!(bob.verify_client(&key_of(&a2)).await.unwrap());
@@ -398,7 +398,7 @@ async fn a_verified_persons_new_basic_device_is_unverified_and_snapshots_stay() 
     let person = bob.state().person_of_user(ALICE).unwrap().clone();
     let seq = bob.last_seq();
     bob.forget_person(&person).unwrap();
-    assert!(bob.state().clients.values().all(|c| c.user != ALICE));
+    assert!(bob.state().clients().values().all(|c| c.user != ALICE));
     bob.save().await.unwrap();
     let published: Vec<Change> = bob
         .changes_since(seq)
@@ -474,7 +474,7 @@ async fn an_accepted_downgrade_warns_and_the_next_sync_rebinds() {
     assert_eq!(before.sender_client, Some(key_of(&basic)));
     until_store(&bob, &changes, |s| {
         s.state()
-            .clients
+            .clients()
             .get(&key_of(&basic))
             .is_some_and(|c| matches!(c.binding, SenderBinding::DidWebvhChanged { .. }))
     })
@@ -507,7 +507,7 @@ async fn an_accepted_downgrade_warns_and_the_next_sync_rebinds() {
     // The next sync binds alice's devices again, with no Commit.
     bob.sync().await.unwrap();
     assert_eq!(
-        bob.state().clients[&key_of(&basic)].binding,
+        bob.state().clients()[&key_of(&basic)].binding,
         SenderBinding::Basic
     );
     let after = received(&bob, &changes, &mut basic, &two, "after").await;
@@ -584,7 +584,7 @@ async fn verifying_a_changed_contact_accepts_only_the_compared_scid() {
     assert!(!bob.verify_person(ALICE, &old).await.unwrap(), "once");
     let person = bob.state().person_of_user(ALICE).unwrap().clone();
     assert_eq!(
-        bob.state().people[&person].verified_scid.as_deref(),
+        bob.state().people()[&person].verified_scid.as_deref(),
         Some(old.as_str())
     );
     let verified = received(&bob, &changes, &mut a1, &one, "verified").await;
@@ -639,7 +639,7 @@ async fn verifying_a_changed_contact_accepts_only_the_compared_scid() {
         assert_eq!(agent.presented_scid(ALICE), None);
     }
     assert_eq!(
-        bob.state().people[&person].verified_scid.as_deref(),
+        bob.state().people()[&person].verified_scid.as_deref(),
         Some(new.as_str())
     );
     // a1 still presents the old SCID: changed, now that the pin moved.
@@ -653,7 +653,7 @@ async fn verifying_a_changed_contact_accepts_only_the_compared_scid() {
     // Unverifying clears it.
     assert!(bob.unverify_person(ALICE).await);
     assert!(!bob.unverify_person(ALICE).await);
-    assert_eq!(bob.state().people[&person].verified_scid, None);
+    assert_eq!(bob.state().people()[&person].verified_scid, None);
 }
 
 /// Regression test for bead mimid-7n7n.28, step 2: an account-level
@@ -675,7 +675,7 @@ async fn account_notices_make_and_fill_the_system_chat_and_it_comes_back_new() {
     let seq = bob.last_seq();
     bob.tell_reachability(false).await;
     let chat = bob.system_chat().expect("made by the first notice");
-    assert!(bob.state().rooms.is_empty(), "the system Chat is no room");
+    assert!(bob.state().rooms().is_empty(), "the system Chat is no room");
     let published: Vec<Change> = bob
         .changes_since(seq)
         .unwrap()
@@ -706,7 +706,10 @@ async fn account_notices_make_and_fill_the_system_chat_and_it_comes_back_new() {
     let seq = bob.last_seq();
     assert_eq!(bob.forget_system_chat(), Some(chat.key.clone()));
     assert!(bob.system_chat().is_none());
-    assert!(bob.state().messages.is_empty(), "its notices went with it");
+    assert!(
+        bob.state().messages().is_empty(),
+        "its notices went with it"
+    );
     bob.save().await.unwrap();
     let published: Vec<Change> = bob
         .changes_since(seq)
@@ -788,7 +791,7 @@ async fn an_edit_reaction_or_retraction_carries_its_own_devices_trust() {
     a1.invite(&room, BOB).await.unwrap();
     received(&bob, &changes, &mut a1, &room, "hello").await;
     until_store(&bob, &changes, |s| {
-        s.state().clients.contains_key(&key_of(&a1))
+        s.state().clients().contains_key(&key_of(&a1))
     })
     .await;
     assert!(bob.verify_client(&key_of(&a1)).await.unwrap());
@@ -840,10 +843,10 @@ async fn an_edit_reaction_or_retraction_carries_its_own_devices_trust() {
         .await
         .unwrap();
     until_store(&bob, &changes, |s| {
-        s.state().messages[&key].deleted.is_some()
+        s.state().messages()[&key].deleted.is_some()
     })
     .await;
-    let m = bob.state().messages[&key].clone();
+    let m = bob.state().messages()[&key].clone();
     assert_eq!(m.sender_trust, Some(SenderTrust::Unverified));
     assert_eq!(m.sender_client, Some(key_of(&a2)));
     // Another message's retraction leaves the reaction's own snapshot.
@@ -865,7 +868,7 @@ async fn an_edit_reaction_or_retraction_carries_its_own_devices_trust() {
     // Verifying the reacting device later rewrites no reaction: the
     // snapshot is what was true when it arrived (decision mimid-islt).
     until_store(&bob, &changes, |s| {
-        s.state().clients.contains_key(&key_of(&a2))
+        s.state().clients().contains_key(&key_of(&a2))
     })
     .await;
     assert!(bob.verify_client(&key_of(&a2)).await.unwrap());

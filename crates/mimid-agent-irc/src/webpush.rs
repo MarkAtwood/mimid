@@ -542,12 +542,12 @@ fn message_line(shared: &Shared, m: &Message) -> Option<Pushed> {
     }
     let (target, direct, replies_to_me) = {
         let state = shared.store.state();
-        let room = state.rooms.get(&m.room)?;
+        let room = state.rooms().get(&m.room)?;
         if room.status != RoomStatus::Active {
             return None;
         }
         let replies_to_me = matches!(&m.in_reply_to, Some(Reply::Message(k))
-            if state.messages.get(k).is_some_and(|t| t.sender == Sender::User(me.uri.clone())));
+            if state.messages().get(k).is_some_and(|t| t.sender == Sender::User(me.uri.clone())));
         let direct = room.direct_peer(&me.uri) == Some(sender.as_str());
         // A second one-to-one room with the sender is a channel (bead
         // mimid-7n7n.22): pushed as a one-to-one message is, under the
@@ -604,7 +604,7 @@ fn message_line(shared: &Shared, m: &Message) -> Option<Pushed> {
 fn lines_of(shared: &Shared, change: &Change) -> Option<Pushed> {
     match change {
         Change::MessageAdded(key) => {
-            let m = shared.store.state().messages.get(key)?.clone();
+            let m = shared.store.state().messages().get(key)?.clone();
             message_line(shared, &m)
         }
         Change::InvitePending(number) => {
@@ -635,9 +635,12 @@ fn lines_of(shared: &Shared, change: &Change) -> Option<Pushed> {
             let me = shared.names().own().clone();
             let (target, at) = {
                 let state = shared.store.state();
-                let position = state.read_positions.get(key)?;
-                let at = state.messages.get(position.message.as_ref()?)?.accepted_at;
-                let room = state.rooms.get(&position.room)?;
+                let position = state.read_positions().get(key)?;
+                let at = state
+                    .messages()
+                    .get(position.message.as_ref()?)?
+                    .accepted_at;
+                let room = state.rooms().get(&position.room)?;
                 let shown = shared.names().channel(&position.room).is_some();
                 let target = match room.direct_peer(&me.uri) {
                     Some(peer) if !shown => peer.to_owned(),
@@ -648,7 +651,7 @@ fn lines_of(shared: &Shared, change: &Change) -> Option<Pushed> {
             let target = if target.is_empty() {
                 // The room read before the names are locked: the state
                 // comes first ([`crate::locks`]; bead mimid-1wgh.201).
-                let room = shared.store.state().read_positions.get(key)?.room.clone();
+                let room = shared.store.state().read_positions().get(key)?.room.clone();
                 shared.names().channel(&room)?.to_owned()
             } else {
                 shared.names().nick(&target)

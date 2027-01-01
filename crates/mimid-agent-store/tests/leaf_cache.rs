@@ -233,7 +233,10 @@ fn epoch_of(store: &Store, room: &str) -> Option<u64> {
 
 fn person(store: &Store, user: &str) -> (Option<u32>, Option<String>) {
     let state = store.state();
-    let Some(person) = state.person_of_user(user).and_then(|k| state.people.get(k)) else {
+    let Some(person) = state
+        .person_of_user(user)
+        .and_then(|k| state.people().get(k))
+    else {
         return (None, None);
     };
     (person.clients, person.did.clone())
@@ -401,7 +404,7 @@ async fn a_person_keeps_the_did_key_entries_of_the_verified_log() {
         let has = |user: &str, did: &str, keys: &[String]| {
             state
                 .person_of_user(user)
-                .and_then(|key| state.people.get(key))
+                .and_then(|key| state.people().get(key))
                 .is_some_and(|person| {
                     person.did.as_deref() == Some(did) && person.did_keys.as_slice() == keys
                 })
@@ -414,7 +417,7 @@ async fn a_person_keeps_the_did_key_entries_of_the_verified_log() {
     let person = |user: &str| {
         state
             .person_of_user(user)
-            .and_then(|key| state.people.get(key))
+            .and_then(|key| state.people().get(key))
             .cloned()
             .expect("a person record")
     };

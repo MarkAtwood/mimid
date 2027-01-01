@@ -299,7 +299,7 @@ async fn a_user_is_taken_out_of_every_kind_of_room_beside_a_running_daemon() {
         .await
         .unwrap();
     until_store("bob's message", &daemon.alice, |s| {
-        s.state().messages.values().any(|m| m.body == "for alice")
+        s.state().messages().values().any(|m| m.body == "for alice")
     })
     .await;
     let old = Duration::from_secs(2 * 3600);

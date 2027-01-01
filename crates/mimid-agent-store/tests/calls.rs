@@ -221,14 +221,14 @@ async fn a_call_started_from_a_chat_keys_itself_among_its_people() {
     .await;
     let bob_call = bob.state().room_of_uri(&call.uri).cloned().unwrap();
     assert_eq!(
-        bob.state().rooms[&bob_call].parent.as_deref(),
+        bob.state().rooms()[&bob_call].parent.as_deref(),
         Some(chat_uri.as_str())
     );
     // The marker, not the parent, says it is a call (bead mimid-7n7n.12).
     assert!(call.call, "the caller's record is a call: {call:?}");
-    assert!(bob.state().rooms[&bob_call].call);
-    assert!(!bob.state().rooms[&bob_chat].call);
-    assert_eq!(bob.state().rooms[&bob_chat].parent, None);
+    assert!(bob.state().rooms()[&bob_call].call);
+    assert!(!bob.state().rooms()[&bob_chat].call);
+    assert_eq!(bob.state().rooms()[&bob_chat].parent, None);
 
     // The keying: the same secret on both sides, and not the chat's.
     let hers = alice.media_secret(&call.key).await.unwrap();
@@ -250,7 +250,7 @@ async fn a_call_started_from_a_chat_keys_itself_among_its_people() {
 async fn a_call_stays_inside_the_chat_it_is_started_from() {
     let dir = tempfile::tempdir().unwrap();
     let (alice, _bob, chat_uri, chat_key, _bob_chat, _changes) = alice_and_bob(dir.path()).await;
-    let rooms_before = alice.state().rooms.len();
+    let rooms_before = alice.state().rooms().len();
 
     let refused = alice
         .start_call(alice.new_key(), &chat_key, Some(&[CAROL.to_owned()]))
@@ -260,7 +260,7 @@ async fn a_call_stays_inside_the_chat_it_is_started_from() {
         "{refused:?}"
     );
     assert_eq!(
-        alice.state().rooms.len(),
+        alice.state().rooms().len(),
         rooms_before,
         "nothing was hosted for a call that was refused"
     );
@@ -311,7 +311,7 @@ async fn a_call_signal_arrives_as_a_change_and_not_as_a_message() {
     })
     .await;
     let bob_call = bob.state().room_of_uri(&call.uri).cloned().unwrap();
-    let messages_before = bob.state().messages.len();
+    let messages_before = bob.state().messages().len();
 
     const OFFER: &str = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n";
     alice
@@ -360,7 +360,7 @@ async fn a_call_signal_arrives_as_a_change_and_not_as_a_message() {
     assert_eq!(sdp, OFFER);
 
     assert_eq!(
-        bob.state().messages.len(),
+        bob.state().messages().len(),
         messages_before,
         "signalling is not content, so no Message record is kept"
     );
@@ -451,7 +451,7 @@ async fn a_call_invite_is_joined_whatever_the_policy_says() {
     let state = bob.state();
     let key = state.room_of_uri(&call.uri).expect("the call room, joined");
     assert_eq!(
-        state.rooms[key].parent.as_deref(),
+        state.rooms()[key].parent.as_deref(),
         Some(chat.uri.as_str()),
         "joined as the call room it is"
     );
@@ -557,8 +557,11 @@ async fn a_sub_room_that_is_not_a_call_waits_under_the_invite_policy() {
     until_store(&bob, &changes, |s| s.state().room_of_uri(&sub).is_some()).await;
     let state = bob.state();
     let key = state.room_of_uri(&sub).expect("joined once accepted");
-    assert_eq!(state.rooms[key].parent.as_deref(), Some(chat.uri.as_str()));
-    assert!(!state.rooms[key].call, "{:?}", state.rooms[key]);
+    assert_eq!(
+        state.rooms()[key].parent.as_deref(),
+        Some(chat.uri.as_str())
+    );
+    assert!(!state.rooms()[key].call, "{:?}", state.rooms()[key]);
 }
 
 /// A call under a one-to-one chat holds exactly two people, which is
@@ -599,7 +602,7 @@ async fn a_call_under_a_one_to_one_chat_holds_two() {
 
     let others = {
         let state = alice.state();
-        let room = &state.rooms[&direct.key];
+        let room = &state.rooms()[&direct.key];
         assert!(
             room.direct,
             "room-policy-04 §5 fixed_membership, max_users 2"
@@ -625,7 +628,7 @@ async fn a_call_under_a_one_to_one_chat_holds_two() {
 
     let state = alice.state();
     let room = state
-        .rooms
+        .rooms()
         .values()
         .find(|r| r.uri == call.uri)
         .expect("the call room");

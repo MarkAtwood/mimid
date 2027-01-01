@@ -37,7 +37,7 @@ fn with_irc(mut config: Config) -> Config {
 fn by_msgid(store: &Store, msgid: &str) -> Option<Message> {
     store
         .state()
-        .messages
+        .messages()
         .values()
         .find(|m| m.sender_msg_id == msgid)
         .cloned()
@@ -48,14 +48,14 @@ fn by_msgid(store: &Store, msgid: &str) -> Option<Message> {
 async fn msgid_of(store: &Store, body: &str) -> String {
     common::until_store(body, store, |s| {
         s.state()
-            .messages
+            .messages()
             .values()
             .any(|m| m.body == body && m.mimi_id.is_some())
     })
     .await;
     store
         .state()
-        .messages
+        .messages()
         .values()
         .find(|m| m.body == body)
         .unwrap()

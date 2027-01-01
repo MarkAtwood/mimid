@@ -130,7 +130,7 @@ fn roles() -> RoleData {
 fn role_in(store: &Store, uri: &str, user: &str) -> Option<u32> {
     store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|r| r.uri == uri)
         .and_then(|r| r.participants.iter().find(|p| p.user == user)?.role)
@@ -220,7 +220,7 @@ async fn authority_follows_capabilities_not_role_names() {
     let reader_role = |store: &mimid_agent_store::Store| {
         store
             .state()
-            .rooms
+            .rooms()
             .values()
             .find(|r| r.uri == room)
             .and_then(|r| r.participants.iter().find(|p| p.user == BOB)?.role)
@@ -236,7 +236,7 @@ async fn authority_follows_capabilities_not_role_names() {
     // The record says so, and IRC answers at once with 404.
     {
         let state = bob.store.state();
-        let record = state.rooms.values().find(|r| r.uri == room).unwrap();
+        let record = state.rooms().values().find(|r| r.uri == room).unwrap();
         assert!(!record.may_send(BOB));
         assert!(record.may_send(ALICE));
     }
@@ -251,7 +251,7 @@ async fn authority_follows_capabilities_not_role_names() {
     assert!(
         !bob.store
             .state()
-            .messages
+            .messages()
             .values()
             .any(|m| m.body == "hello"),
         "the refused message was kept"

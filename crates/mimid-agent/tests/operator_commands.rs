@@ -113,7 +113,7 @@ fn no_room_holds(store: &mimid_agent_store::Store, marker: &str) -> bool {
     let system = store.system_chat().map(|chat| chat.key);
     !store
         .state()
-        .messages
+        .messages()
         .values()
         .any(|message| Some(&message.room) != system.as_ref() && message.body.contains(marker))
 }
@@ -325,7 +325,7 @@ async fn the_operator_commands_run_from_irc_and_the_system_chat() {
         .create_room(daemon.alice.new_key(), "ops", &[BOB.to_owned()])
         .await
         .unwrap();
-    assert!(daemon.alice.state().rooms.contains_key(&room.key));
+    assert!(daemon.alice.state().rooms().contains_key(&room.key));
     for marker in [
         "BLOB-BYTES",
         "Enrolled carol",

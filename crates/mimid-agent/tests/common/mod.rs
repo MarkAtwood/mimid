@@ -130,7 +130,7 @@ pub fn logs() {
 /// `roomId` (jmap-chat-spec ff79fbd cut it), so this is how a test knows
 /// which room a Chat shows.
 pub fn room_of_chat(store: &mimid_agent_store::Store, chat: &str) -> Option<String> {
-    store.state().rooms.get(chat).map(|room| room.uri.clone())
+    store.state().rooms().get(chat).map(|room| room.uri.clone())
 }
 
 /// Whether the JMAP Chat object `chat` is bound to the room `uri` in

@@ -195,7 +195,7 @@ impl Store {
         }
         let state = self.state();
         let shown = person_of(&state, &new.user)
-            .and_then(|key| state.people.get(&key))
+            .and_then(|key| state.people().get(&key))
             .and_then(|p| p.display_name.as_deref());
         (shown == Some(was.as_str())).then(|| {
             NameLost::new(
@@ -283,7 +283,7 @@ impl Store {
             Some(key) => {
                 let unchanged = self
                     .state()
-                    .people
+                    .people()
                     .get(&key)
                     .is_some_and(|p| p.display_name == name);
                 if !unchanged {
@@ -313,7 +313,7 @@ impl Store {
         let mut guard = self.state();
         let state = &mut *guard;
         let Some(room) = state
-            .rooms
+            .rooms()
             .values()
             .find(|r| normalized_uri(&r.uri) == room_uri)
             .map(|r| r.key.clone())
@@ -342,20 +342,28 @@ impl Store {
             .map(|m| (m.key.clone(), (m.accepted_at, m.seq)));
         let mut moved = Vec::new();
         if let Some((last, at)) = newest {
-            let messages = &state.messages;
-            for position in state.read_positions.values_mut() {
-                if position.room != room {
-                    continue;
-                }
-                let behind = position
-                    .message
-                    .as_ref()
-                    .and_then(|k| messages.get(k))
-                    .is_none_or(|m| (m.accepted_at, m.seq) < at);
-                if behind {
+            // Which positions are behind is read first and moved after:
+            // the records and the read positions are one borrow of the
+            // state now that the tables are private (bead
+            // mimid-hehk.260.1.1), so the walk cannot hold both.
+            let behind: Vec<Key> = state
+                .read_positions()
+                .values()
+                .filter(|position| position.room == room)
+                .filter(|position| {
+                    position
+                        .message
+                        .as_ref()
+                        .and_then(|k| state.messages().get(k))
+                        .is_none_or(|m| (m.accepted_at, m.seq) < at)
+                })
+                .map(|position| position.key.clone())
+                .collect();
+            for key in behind {
+                if let Some(position) = state.read_position_mut(&key) {
                     position.message = Some(last.clone());
                     position.at = Some(mark.read_at);
-                    moved.push(position.key.clone());
+                    moved.push(key);
                 }
             }
         }
@@ -395,7 +403,7 @@ fn person_of(state: &State, user: &str) -> Option<Key> {
     }
     let user = normalized_uri(user);
     state
-        .people
+        .people()
         .values()
         .find(|p| normalized_uri(&p.user) == user)
         .map(|p| p.key.clone())

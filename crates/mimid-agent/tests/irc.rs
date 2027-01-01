@@ -1033,7 +1033,7 @@ async fn two_daemons_chat_over_irc_and_jmap() {
     // group, which is a 403 and not the new room (bead mimid-2f1o).
     let lobby = {
         let state = bob.store.state();
-        let rooms: Vec<&Room> = state.rooms.values().collect();
+        let rooms: Vec<&Room> = state.rooms().values().collect();
         assert_eq!(rooms.len(), 1, "{rooms:#?}");
         rooms[0].uri.clone()
     };
@@ -1284,7 +1284,7 @@ async fn a_connection_behind_the_feed_resyncs_from_the_records() {
 fn room_record(store: &Store, uri: &str) -> Option<(RoomStatus, Vec<String>)> {
     store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|r| r.uri == uri)
         .map(|r| {
@@ -1340,7 +1340,7 @@ async fn a_room_left_and_joined_again_is_shown_again() {
     .await;
     let uri = {
         let state = bob.store.state();
-        let rooms: Vec<&Room> = state.rooms.values().collect();
+        let rooms: Vec<&Room> = state.rooms().values().collect();
         assert_eq!(rooms.len(), 1, "{rooms:#?}");
         rooms[0].uri.clone()
     };
@@ -1366,7 +1366,7 @@ async fn a_room_left_and_joined_again_is_shown_again() {
         })
         .await;
     assert_eq!(status, RoomStatus::Active, "{participants:?}");
-    assert_eq!(bob.store.state().rooms.len(), 1, "the same record");
+    assert_eq!(bob.store.state().rooms().len(), 1, "the same record");
     let names = joined(&mut b, BOB_MASK, "#lobby").await;
     assert!(names.contains(&format!("@{ALICE_NICK}")), "{names:?}");
     assert!(names.contains(&BOB_NICK.to_owned()), "{names:?}");
@@ -1440,7 +1440,7 @@ async fn join_0_leaves_every_room() {
     let uris: Vec<String> = alice
         .store
         .state()
-        .rooms
+        .rooms()
         .values()
         .map(|r| r.uri.clone())
         .collect();
@@ -1529,7 +1529,7 @@ async fn topic_sets_the_subject_for_every_member() {
     let uri = alice
         .store
         .state()
-        .rooms
+        .rooms()
         .values()
         .next()
         .unwrap()
@@ -1623,7 +1623,7 @@ async fn topic_sets_the_subject_for_every_member() {
 
 /// Whether `store` holds a message with `body`.
 fn holds(store: &Store, body: &str) -> bool {
-    store.state().messages.values().any(|m| m.body == body)
+    store.state().messages().values().any(|m| m.body == body)
 }
 
 /// Waits until `store` no longer holds a message with `body`.
@@ -3016,13 +3016,13 @@ async fn msgid_names_the_message_a_client_was_shown() {
     let (id, uri) = {
         let state = alice.store.state();
         let record = state
-            .messages
+            .messages()
             .values()
             .find(|m| m.sender_msg_id == msgid)
             .expect("the record of the echoed message");
         (
             record.mimi_id.expect("its message ID"),
-            state.rooms[&record.room].uri.clone(),
+            state.rooms()[&record.room].uri.clone(),
         )
     };
     let id: String = id.0.iter().map(|o| format!("{o:02x}")).collect();
@@ -3113,7 +3113,7 @@ async fn burn_and_expire_from_irc() {
     let room = bob
         .store
         .state()
-        .room_of_uri(&alice.store.state().rooms.values().next().unwrap().uri)
+        .room_of_uri(&alice.store.state().rooms().values().next().unwrap().uri)
         .cloned()
         .unwrap();
     b.send("PRIVMSG *mimid :expire #lobby").await;
@@ -3127,7 +3127,7 @@ async fn burn_and_expire_from_irc() {
             .starts_with("#lobby: messages are deleted here 2s after they arrive")
     );
     assert_eq!(
-        bob.store.state().rooms[&room].message_expiry_seconds,
+        bob.store.state().rooms()[&room].message_expiry_seconds,
         Some(2)
     );
     // "stays" arrived long enough ago, or will have soon.
@@ -3138,7 +3138,10 @@ async fn burn_and_expire_from_irc() {
     assert!(holds(&alice.store, "short-lived") && holds(&alice.store, "stays"));
     b.send("PRIVMSG *mimid :expire #lobby off").await;
     assert_eq!(service_says(&mut b).await, "#lobby: messages are kept");
-    assert_eq!(bob.store.state().rooms[&room].message_expiry_seconds, None);
+    assert_eq!(
+        bob.store.state().rooms()[&room].message_expiry_seconds,
+        None
+    );
 
     drop((a, b));
     bob.stop().await;
@@ -3394,7 +3397,7 @@ async fn lusers_counts_this_users_clients_and_channels() {
     .unwrap();
     alice.store.state().insert_room(direct);
     alice.store.save().await.unwrap();
-    assert_eq!(alice.store.state().rooms.len(), 2);
+    assert_eq!(alice.store.state().rooms().len(), 2);
 
     let lines = lusers(&mut a).await;
     let codes: Vec<&str> = lines.iter().map(|m| m.command.as_str()).collect();
@@ -3904,7 +3907,7 @@ async fn a_kicked_user_comes_back_by_join() {
     let uri = alice
         .store
         .state()
-        .rooms
+        .rooms()
         .values()
         .next()
         .unwrap()
@@ -3969,7 +3972,7 @@ async fn join_of_the_channel_a_kicked_user_was_in_rejoins_that_room() {
     let uri = alice
         .store
         .state()
-        .rooms
+        .rooms()
         .values()
         .next()
         .unwrap()
@@ -4012,7 +4015,7 @@ async fn join_of_the_channel_a_kicked_user_was_in_rejoins_that_room() {
     assert_eq!(online.params, [ALICE_NICK, BOB_MASK]);
     {
         let state = bob.store.state();
-        let rooms: Vec<&Room> = state.rooms.values().collect();
+        let rooms: Vec<&Room> = state.rooms().values().collect();
         assert_eq!(rooms.len(), 1, "no new room: {rooms:#?}");
         assert_eq!(rooms[0].uri, uri);
         assert_eq!(rooms[0].status, RoomStatus::Active);
@@ -4043,7 +4046,15 @@ async fn join_of_a_channel_while_its_leave_is_in_progress_says_to_retry() {
     a.send(&format!("INVITE {BOB} #lobby")).await;
     a.until_command("341").await;
     joined(&mut b, BOB_MASK, "#lobby").await;
-    let key = bob.store.state().rooms.values().next().unwrap().key.clone();
+    let key = bob
+        .store
+        .state()
+        .rooms()
+        .values()
+        .next()
+        .unwrap()
+        .key
+        .clone();
 
     // Bob's leave is sent and the hub accepts it, but his syncs are held,
     // so the Commit that removes him is not read: his record stays Leaving.
@@ -4055,7 +4066,7 @@ async fn join_of_a_channel_while_its_leave_is_in_progress_says_to_retry() {
     })
     .await;
     assert_eq!(
-        bob.store.state().rooms[&key].status,
+        bob.store.state().rooms()[&key].status,
         RoomStatus::Leaving,
         "the leave has not finished"
     );
@@ -4084,8 +4095,13 @@ async fn join_of_a_channel_while_its_leave_is_in_progress_says_to_retry() {
     );
     {
         let state = bob.store.state();
-        assert_eq!(state.rooms.len(), 1, "no second room: {:#?}", state.rooms);
-        assert_eq!(state.rooms[&key].status, RoomStatus::Leaving);
+        assert_eq!(
+            state.rooms().len(),
+            1,
+            "no second room: {:#?}",
+            state.rooms()
+        );
+        assert_eq!(state.rooms()[&key].status, RoomStatus::Leaving);
     }
 
     drop(held);
@@ -4120,7 +4136,7 @@ async fn join_of_a_channel_left_for_good_hosts_a_new_room_and_says_so() {
     let old = alice
         .store
         .state()
-        .rooms
+        .rooms()
         .values()
         .next()
         .unwrap()
@@ -4154,10 +4170,10 @@ async fn join_of_a_channel_left_for_good_hosts_a_new_room_and_says_so() {
     assert_eq!(new.params[0], "#lobby");
     {
         let state = bob.store.state();
-        assert_eq!(state.rooms.len(), 2, "{:#?}", state.rooms);
-        let left = state.rooms.values().find(|r| r.uri == old).unwrap();
+        assert_eq!(state.rooms().len(), 2, "{:#?}", state.rooms());
+        let left = state.rooms().values().find(|r| r.uri == old).unwrap();
         assert_eq!(left.status, RoomStatus::Left);
-        let hosted = state.rooms.values().find(|r| r.uri != old).unwrap();
+        let hosted = state.rooms().values().find(|r| r.uri != old).unwrap();
         assert_eq!(hosted.status, RoomStatus::Active);
         assert_eq!(hosted.name.as_deref(), Some("lobby"));
     }

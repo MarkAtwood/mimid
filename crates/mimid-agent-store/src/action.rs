@@ -878,7 +878,7 @@ impl Store {
     ) -> Result<(Reply, mimi_content::MessageId), ActionError> {
         let state = self.state();
         let message = state
-            .messages
+            .messages()
             .get(target)
             .ok_or_else(|| ActionError::NoSuchMessage(target.to_owned()))?;
         if message.room != room {
@@ -901,7 +901,7 @@ impl Store {
         match &options.topic {
             Topic::OfReply => Ok(options.in_reply_to.as_ref().and_then(|target| {
                 self.state()
-                    .messages
+                    .messages()
                     .get(target)
                     .and_then(|message| message.topic_id.clone())
             })),
@@ -920,7 +920,7 @@ impl Store {
     /// The URI of room `key`.
     fn room_uri(&self, key: &str) -> Result<String, ActionError> {
         self.state()
-            .rooms
+            .rooms()
             .get(key)
             .map(|room| room.uri.clone())
             .ok_or_else(|| ActionError::NoSuchRoom(key.to_owned()))
@@ -933,7 +933,7 @@ impl Store {
             return;
         };
         let roles = RoomRoles::of(agent, uri);
-        if let Some(room) = self.state().rooms.get_mut(key) {
+        if let Some(room) = self.state().room_mut(key) {
             roles.apply(room, &participants);
         }
     }
@@ -1229,7 +1229,7 @@ impl Store {
         let among = options.among.as_deref();
         let parent_room = self
             .state()
-            .rooms
+            .rooms()
             .get(parent)
             .cloned()
             .ok_or_else(|| ActionError::NoSuchRoom(parent.to_owned()))?;
@@ -1430,7 +1430,7 @@ impl Store {
         let mut agent = self.agent.lock().await;
         let span = tracing::Span::current();
         let found = self.direct_room(user);
-        let found_room = found.and_then(|key| self.state().rooms.get(&key).cloned());
+        let found_room = found.and_then(|key| self.state().rooms().get(&key).cloned());
         if let Some(room) = found_room {
             span.record("room_id", room.uri.as_str());
             span.record("hosted", false);
@@ -1493,7 +1493,7 @@ impl Store {
         // it did not, the pending peer stays, so the next open_direct
         // finds this room rather than making another one.
         self.refresh_participants(agent, &room.key, &room.uri);
-        if let Some(refreshed) = self.state().rooms.get(&room.key).cloned() {
+        if let Some(refreshed) = self.state().rooms().get(&room.key).cloned() {
             room = refreshed;
         }
         Ok((room, outcome))
@@ -1501,7 +1501,7 @@ impl Store {
 
     /// Clears the pending direct peer of room `key`, if it has one.
     fn clear_pending_direct_peer(&self, key: &str) {
-        if let Some(room) = self.state().rooms.get_mut(key) {
+        if let Some(room) = self.state().room_mut(key) {
             room.pending_direct_peer = None;
         }
     }
@@ -1555,9 +1555,9 @@ impl Store {
         let (recorded, active): (BTreeSet<String>, BTreeSet<String>) = {
             let state = self.state();
             (
-                state.rooms.values().map(|r| r.uri.clone()).collect(),
+                state.rooms().values().map(|r| r.uri.clone()).collect(),
                 state
-                    .rooms
+                    .rooms()
                     .values()
                     .filter(|room| room.status == Status::Active)
                     .map(|room| room.uri.clone())
@@ -1603,7 +1603,7 @@ impl Store {
         let mut changes = Vec::new();
         let key = self.room_for(agent, &uri, &mut changes)?;
         self.record(changes);
-        self.state().rooms.get(&key).cloned()
+        self.state().rooms().get(&key).cloned()
     }
 
     /// Makes `changes` in room `key` under one lock of the agent, in the
@@ -1667,7 +1667,7 @@ impl Store {
                 // A queued leave: the sync makes the record leaving once
                 // the agent has sent it (reconcile_rooms).
                 if left == Outcome::Accepted {
-                    if let Some(room) = self.state().rooms.get_mut(key) {
+                    if let Some(room) = self.state().room_mut(key) {
                         room.status = Status::Leaving;
                     }
                     self.record([Change::RoomLeft(key.to_owned())]);
@@ -1796,7 +1796,7 @@ impl Store {
         self.check_leave(&agent, &uri)?;
         let outcome = update_outcome(agent.leave(&uri).await)?;
         if outcome == Outcome::Accepted {
-            if let Some(room) = self.state().rooms.get_mut(key) {
+            if let Some(room) = self.state().room_mut(key) {
                 room.status = Status::Leaving;
             }
             self.record([Change::RoomLeft(key.to_owned())]);
@@ -1828,7 +1828,7 @@ impl Store {
         let mut agent = self.agent.lock().await;
         let outcome = update_outcome(agent.remove_own_clients(&uri).await)?;
         if outcome == Outcome::Accepted {
-            if let Some(room) = self.state().rooms.get_mut(key) {
+            if let Some(room) = self.state().room_mut(key) {
                 room.status = Status::Leaving;
             }
             self.record([Change::RoomLeft(key.to_owned())]);
@@ -2025,7 +2025,7 @@ impl Store {
         let removed = {
             let mut state = self.state();
             let room = state
-                .rooms
+                .rooms()
                 .get(key)
                 .ok_or_else(|| ActionError::NoSuchRoom(key.to_owned()))?;
             if !room.direct || room.status != Status::Active {
@@ -2448,11 +2448,11 @@ impl Store {
     fn editable(&self, key: &str) -> Result<Editable, ActionError> {
         let state = self.state();
         let message = state
-            .messages
+            .messages()
             .get(key)
             .ok_or_else(|| ActionError::NoSuchMessage(key.to_owned()))?;
         let uri = state
-            .rooms
+            .rooms()
             .get(&message.room)
             .map(|room| room.uri.clone())
             .ok_or_else(|| ActionError::NoSuchRoom(message.room.clone()))?;
@@ -2522,11 +2522,11 @@ impl Store {
         )?;
         let edited = {
             let mut state = self.state();
-            let edited_at = state.messages.get(key).and_then(|m| m.edited_at);
+            let edited_at = state.messages().get(key).and_then(|m| m.edited_at);
             state.edit_message(key, text.to_owned(), body_type, sent.accepted_at);
             state.add_alias(key, &sent.message_id);
             sent.keep(&mut state, key, || Undo::Edit { edited_at });
-            state.messages.get(key).cloned()
+            state.messages().get(key).cloned()
         };
         drop(agent);
         Ok((self.changed_message(key, edited)?, sent.outcome()))
@@ -2560,12 +2560,12 @@ impl Store {
         )?;
         let (retracted, taken) = {
             let mut state = self.state();
-            let before = state.messages.get(key).map(Content::of);
+            let before = state.messages().get(key).map(Content::of);
             // retract_message takes these with the content; keep them for
             // the undo if the hub refuses the retraction (bead
             // mimid-hehk.336).
             let pending_attachments: Vec<_> = state
-                .pending_attachments
+                .pending_attachments()
                 .iter()
                 .filter(|pending| pending.message == key)
                 .cloned()
@@ -2582,7 +2582,7 @@ impl Store {
                 });
             }
             state.add_alias(key, &sent.message_id);
-            (state.messages.get(key).cloned(), taken)
+            (state.messages().get(key).cloned(), taken)
         };
         drop(agent);
         // Gone everywhere, as at an expiry: the user's uploads too. A
@@ -2614,7 +2614,7 @@ impl Store {
     ) -> Result<(Message, Outcome), ActionError> {
         let room = self
             .state()
-            .messages
+            .messages()
             .get(message)
             .map(|m| m.room.clone())
             .ok_or_else(|| ActionError::NoSuchMessage(message.to_owned()))?;
@@ -2639,7 +2639,7 @@ impl Store {
                 },
             );
             sent.keep(&mut state, message, || Undo::Reaction);
-            state.messages.get(message).cloned()
+            state.messages().get(message).cloned()
         };
         drop(agent);
         Ok((self.changed_message(message, reacted)?, sent.outcome()))
@@ -2666,7 +2666,7 @@ impl Store {
         let (room, mimi_id, target) = {
             let state = self.state();
             let record = state
-                .messages
+                .messages()
                 .get(message)
                 .ok_or_else(|| ActionError::NoSuchMessage(message.to_owned()))?;
             let own = record
@@ -2693,7 +2693,7 @@ impl Store {
             let reference = message_ref(&mimi_content::MessageId(mimi_id.0));
             let reactions = state.remove_reactions(message, &reference);
             sent.keep(&mut state, message, || Undo::Unreaction { reactions });
-            state.messages.get(message).cloned()
+            state.messages().get(message).cloned()
         };
         drop(agent);
         Ok((self.changed_message(message, now)?, sent.outcome()))
@@ -2705,7 +2705,7 @@ impl Store {
     /// if there is no such message.
     pub fn mark_deleted(&self, key: &str, at: u64) -> bool {
         let mut state = self.state();
-        let Some(message) = state.messages.get_mut(key) else {
+        let Some(message) = state.message_mut(key) else {
             return false;
         };
         if message.deleted.is_none() {
@@ -2782,7 +2782,7 @@ impl Store {
             expires_at,
             ext: BTreeMap::new(),
         };
-        self.state().bans.insert(ban.key.clone(), ban.clone());
+        self.state().insert_ban(ban.clone());
         self.refresh_participants(&agent, key, &uri);
         self.record([
             Change::BanAdded(ban.key.clone()),
@@ -2801,7 +2801,7 @@ impl Store {
         expires_at: Option<u64>,
     ) -> bool {
         let mut state = self.state();
-        let Some(ban) = state.bans.get_mut(key) else {
+        let Some(ban) = state.ban_mut(key) else {
             return false;
         };
         ban.reason = reason;
@@ -2823,13 +2823,13 @@ impl Store {
     /// is [`Outcome::Queued`].
     pub async fn unban(&self, key: &str) -> Result<Option<(Ban, Outcome)>, ActionError> {
         let mut agent = self.agent.lock().await;
-        let Some(ban) = self.state().bans.get(key).cloned() else {
+        let Some(ban) = self.state().bans().get(key).cloned() else {
             return Ok(None);
         };
         let outcome = update_outcome(self.lift_ban(&mut agent, &ban).await)?;
         let uri = {
             let mut state = self.state();
-            state.bans.remove(key);
+            state.remove_ban(key);
             // Kept until the sync sees whether the hub took the unban
             // (crate::queued; bead mimid-7n7n.30).
             if outcome == Outcome::Queued {
@@ -2838,7 +2838,7 @@ impl Store {
                     .retain(|b| !(b.room == ban.room && b.user == ban.user));
                 state.lifted_bans.push(ban.clone());
             }
-            state.rooms.get(&ban.room).map(|r| r.uri.clone())
+            state.rooms().get(&ban.room).map(|r| r.uri.clone())
         };
         self.record([Change::BanLifted(key.to_owned())]);
         if let Some(uri) = uri {
@@ -2899,7 +2899,7 @@ impl Store {
         for key in keys {
             let kept = self
                 .state()
-                .messages
+                .messages()
                 .get(key)
                 .and_then(|m| m.kept_frank.clone())
                 .ok_or_else(|| ActionError::NotReportable(key.clone()))?;
@@ -3013,7 +3013,7 @@ impl Store {
         display_name: Option<String>,
     ) -> Option<(String, bool)> {
         let mut state = self.state();
-        let person = state.people.get_mut(key)?;
+        let person = state.person_mut(key)?;
         let changed = person.display_name != display_name;
         person.display_name = display_name;
         let user = person.user.clone();
@@ -3052,7 +3052,7 @@ impl Store {
     /// and whether it changed, or `None` if there is no such person.
     pub(crate) fn block_person_here(&self, key: &str, blocked: bool) -> Option<(String, bool)> {
         let mut state = self.state();
-        let person = state.people.get_mut(key)?;
+        let person = state.person_mut(key)?;
         let user = person.user.clone();
         if person.blocked == blocked {
             return Some((user, false));
@@ -3095,9 +3095,9 @@ impl Store {
         let (person, clients) = {
             let mut state = self.state();
             let user =
-                mimid_agent_core::uri::normalized_uri(&state.people.get(key)?.user).into_owned();
+                mimid_agent_core::uri::normalized_uri(&state.people().get(key)?.user).into_owned();
             let clients: Vec<Key> = state
-                .clients
+                .clients()
                 .values()
                 .filter(|c| c.user == user)
                 .map(|c| c.key.clone())
@@ -3135,16 +3135,7 @@ impl Store {
         at: Option<u64>,
     ) -> ReadPosition {
         let mut state = self.state();
-        let position = state
-            .read_positions
-            .entry(key.clone())
-            .or_insert_with(|| ReadPosition {
-                key,
-                room: room.clone(),
-                message: None,
-                at: None,
-                ext: BTreeMap::new(),
-            });
+        let position = state.read_position_or_new(key, room.clone());
         position.room = room;
         position.message = message;
         position.at = at;
@@ -3155,11 +3146,11 @@ impl Store {
         let read: Vec<Key> = position
             .message
             .as_ref()
-            .and_then(|last| state.messages.get(last))
+            .and_then(|last| state.messages().get(last))
             .map(|last| (last.accepted_at, last.seq))
             .map(|upto| {
                 state
-                    .messages
+                    .messages()
                     .values()
                     .filter(|m| m.room == position.room && (m.accepted_at, m.seq) <= upto)
                     .filter(|m| m.read_at.is_none())
@@ -3183,7 +3174,7 @@ impl Store {
 
     /// Forgets read position `key`.
     pub fn forget_read_position(&self, key: &str) -> Option<ReadPosition> {
-        let position = self.state().read_positions.remove(key)?;
+        let position = self.state().remove_read_position(key)?;
         self.record([Change::ReadPositionForgotten(key.to_owned())]);
         Some(position)
     }

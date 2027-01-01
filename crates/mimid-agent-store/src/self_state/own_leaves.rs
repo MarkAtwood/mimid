@@ -135,7 +135,7 @@ impl Store {
             // record_clients made the device's record in this pass.
             let fingerprint = self
                 .state()
-                .clients
+                .clients()
                 .get(&client)
                 .and_then(|c| c.fingerprint.clone());
             let kind = NoticeKind::OwnIdentityChanged {

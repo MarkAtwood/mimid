@@ -163,7 +163,7 @@ fn json_line<T: serde::de::DeserializeOwned>(lines: &[String]) -> T {
 fn stored_bodies(store: &mimid_agent_store::Store) -> String {
     store
         .state()
-        .messages
+        .messages()
         .values()
         .map(|message| message.body.as_str())
         .collect::<Vec<_>>()

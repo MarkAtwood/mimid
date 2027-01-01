@@ -441,7 +441,7 @@ async fn a_run_with_the_surface_off_does_not_lose_the_call() {
         .to_owned();
     {
         let st = alice.store.state();
-        for r in st.rooms.values() {
+        for r in st.rooms().values() {
             eprintln!(
                 "PROBE-CREATE key={} parent={:?} ext={}",
                 r.key,
@@ -468,7 +468,7 @@ async fn a_run_with_the_surface_off_does_not_lose_the_call() {
     alice.stop().await;
     {
         let st = kept_store.state();
-        for r in st.rooms.values() {
+        for r in st.rooms().values() {
             eprintln!(
                 "PROBE-STOP key={} parent={:?} ext={}",
                 r.key,
@@ -490,7 +490,7 @@ async fn a_run_with_the_surface_off_does_not_lose_the_call() {
     without.store.save().await.unwrap();
     {
         let st = without.store.state();
-        for r in st.rooms.values() {
+        for r in st.rooms().values() {
             eprintln!(
                 "PROBE-OFF key={} parent={:?} ext={}",
                 r.key,
@@ -504,7 +504,7 @@ async fn a_run_with_the_surface_off_does_not_lose_the_call() {
     let again = Running::start(&on).await;
     {
         let st = again.store.state();
-        for r in st.rooms.values() {
+        for r in st.rooms().values() {
             eprintln!(
                 "PROBE-ON key={} parent={:?} ext={}",
                 r.key,
@@ -589,7 +589,7 @@ async fn a_call_room_the_user_has_left_is_not_restored() {
     let room = {
         let state = alice.store.state();
         state
-            .rooms
+            .rooms()
             .values()
             .find(|room| room.parent.as_deref() == Some(hung_up.uri.as_str()))
             .map(|room| room.key.clone())
@@ -620,7 +620,7 @@ async fn a_call_room_the_user_has_left_is_not_restored() {
     // what is shown, not about forgetting the room.
     let kept = {
         let state = restarted.store.state();
-        state.rooms.contains_key(&room)
+        state.rooms().contains_key(&room)
     };
     assert!(kept, "the call room itself stays in the store");
 
@@ -690,7 +690,7 @@ async fn starting_a_call_makes_one_under_its_rooms_key() {
     let room = {
         let state = alice.store.state();
         state
-            .rooms
+            .rooms()
             .values()
             .find(|room| room.parent.as_deref() == Some(chat.uri.as_str()))
             .map(|room| room.key.clone())
@@ -701,7 +701,7 @@ async fn starting_a_call_makes_one_under_its_rooms_key() {
     // Nothing of the call is in the record: there is no object to store.
     let kept = {
         let state = alice.store.state();
-        state.rooms[&room].ext.get("jmap").cloned()
+        state.rooms()[&room].ext.get("jmap").cloned()
     };
     assert!(kept.is_none(), "a call room keeps no JMAP object: {kept:?}");
 
@@ -788,7 +788,7 @@ async fn a_call_is_refused_when_the_participant_list_holds_three() {
     let no_sync = alice.store.hold_syncs().await;
     {
         let mut state = alice.store.state();
-        let room = state.rooms.get_mut(&chat.key).expect("the chat");
+        let room = state.room_mut(&chat.key).expect("the chat");
         for user in ["mimi://a.example/u/carol", "mimi://a.example/u/dave"] {
             room.participants
                 .push(mimid_agent_store::record::Participant {
@@ -823,7 +823,7 @@ async fn a_call_is_refused_when_the_participant_list_holds_three() {
     // mimid-h5c2).
     let others = {
         let state = alice.store.state();
-        let room = state.rooms.get(&chat.key).expect("the chat");
+        let room = state.rooms().get(&chat.key).expect("the chat");
         room.others(alice.store.user()).len()
     };
     assert_eq!(
@@ -849,9 +849,13 @@ async fn a_call_is_refused_when_the_participant_list_holds_three() {
     let (call_rooms, messages) = {
         let state = alice.store.state();
         (
-            state.rooms.values().filter(|r| r.parent.is_some()).count(),
             state
-                .messages
+                .rooms()
+                .values()
+                .filter(|r| r.parent.is_some())
+                .count(),
+            state
+                .messages()
                 .values()
                 .filter(|m| m.room == chat.key)
                 .count(),
@@ -888,7 +892,7 @@ async fn ending_a_call_over_jmap_leaves_its_room() {
     );
     {
         let state = alice.store.state();
-        let room = &state.rooms[&call];
+        let room = &state.rooms()[&call];
         assert!(room.call, "the call's own room");
         assert_eq!(room.parent.as_deref(), Some(chat.uri.as_str()));
         assert_eq!(room.status, mimid_agent_store::record::RoomStatus::Active);
@@ -925,7 +929,7 @@ async fn ending_a_call_over_jmap_leaves_its_room() {
 
     {
         let state = alice.store.state();
-        let room = &state.rooms[&call];
+        let room = &state.rooms()[&call];
         assert_ne!(
             room.status,
             mimid_agent_store::record::RoomStatus::Active,
@@ -985,7 +989,7 @@ async fn destroying_a_call_over_jmap_leaves_its_room() {
 
     {
         let state = alice.store.state();
-        let room = &state.rooms[&call];
+        let room = &state.rooms()[&call];
         assert_ne!(
             room.status,
             mimid_agent_store::record::RoomStatus::Active,
@@ -1058,7 +1062,7 @@ async fn a_patch_that_does_not_end_a_call_is_refused_and_changes_nothing() {
     {
         let state = alice.store.state();
         assert_eq!(
-            state.rooms[&call].status,
+            state.rooms()[&call].status,
             mimid_agent_store::record::RoomStatus::Active,
             "a refused patch leaves the call room alone"
         );

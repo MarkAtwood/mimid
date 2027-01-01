@@ -254,7 +254,7 @@ fn blocked(store: &Store, user: &str) -> bool {
 fn name_of(store: &Store, user: &str) -> Option<String> {
     let state = store.state();
     let key = state.person_of_user(user)?;
-    state.people.get(key)?.display_name.clone()
+    state.people().get(key)?.display_name.clone()
 }
 
 /// `store`'s name-replaced notices, each with its text; every one in the
@@ -262,7 +262,7 @@ fn name_of(store: &Store, user: &str) -> Option<String> {
 fn name_notices(store: &Store) -> Vec<(NoticeKind, String)> {
     let state = store.state();
     state
-        .messages
+        .messages()
         .values()
         .filter_map(|m| {
             let kind = m

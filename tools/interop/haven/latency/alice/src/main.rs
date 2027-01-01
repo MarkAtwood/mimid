@@ -572,7 +572,7 @@ enabled = true
         loop {
             let found = client
                 .state()
-                .rooms
+                .rooms()
                 .values()
                 .find(|r| r.uri == uri && r.status == RoomStatus::Active)
                 .map(|r| r.key.clone());
@@ -630,7 +630,7 @@ enabled = true
         let (t_end, received_at) = loop {
             let found = client
                 .state()
-                .messages
+                .messages()
                 .values()
                 .find(|m| m.body == pong)
                 .map(|m| m.received_at);

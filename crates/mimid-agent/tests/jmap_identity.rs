@@ -166,7 +166,7 @@ async fn room_with(
     .await;
     common::until_store("the daemon to join", &daemon.store, |s| {
         s.state()
-            .rooms
+            .rooms()
             .values()
             .any(|r| r.uri == room && r.status == mimid_agent_store::record::RoomStatus::Active)
     })
@@ -497,7 +497,7 @@ async fn both_see_one_code_and_it_alone_verifies_and_own_identity_marks_this_dev
     let room = bob
         .store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|r| r.name.as_deref() == Some("codes"))
         .unwrap()

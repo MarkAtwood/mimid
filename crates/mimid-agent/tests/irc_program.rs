@@ -139,7 +139,7 @@ fn room(alice: &Running, name: &str) -> Room {
     alice
         .store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|r| r.name.as_deref() == Some(name))
         .cloned()
@@ -626,7 +626,7 @@ async fn the_agent_going_and_coming_back_is_told() {
         !again
             .store
             .state()
-            .messages
+            .messages()
             .values()
             .any(|m| m.body == "while down"),
         "a refused PRIVMSG was not kept"
@@ -684,7 +684,7 @@ async fn a_message_too_large_for_a_frame_is_shown_as_such() {
     let key = alice
         .store
         .state()
-        .messages
+        .messages()
         .values()
         .find(|m| m.body == "small for now")
         .expect("the message sent")
@@ -693,8 +693,7 @@ async fn a_message_too_large_for_a_frame_is_shown_as_such() {
     alice
         .store
         .state()
-        .messages
-        .get_mut(&key)
+        .message_mut(&key)
         .expect("the message sent")
         .body = huge;
     assert!(alice.store.mark_deleted(&key, 1));

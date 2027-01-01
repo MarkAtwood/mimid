@@ -194,7 +194,7 @@ async fn senders_time_read_rules_and_policy_over_jmap() {
         "{read}"
     );
     assert!(!there(&b, &id(&burn_b)).await);
-    assert!(!bob.store.state().messages.contains_key(&id(&burn_b)));
+    assert!(!bob.store.state().messages().contains_key(&id(&burn_b)));
     // expiresAfterReadSeconds: a second after the read.
     b.call(
         "Message/set",
@@ -233,7 +233,7 @@ async fn senders_time_read_rules_and_policy_over_jmap() {
         "{set}"
     );
     assert_eq!(
-        bob.store.state().rooms[&chat_b].message_expiry_seconds,
+        bob.store.state().rooms()[&chat_b].message_expiry_seconds,
         Some(1)
     );
     post(&a, &chat_a, "policy", json!({})).await;

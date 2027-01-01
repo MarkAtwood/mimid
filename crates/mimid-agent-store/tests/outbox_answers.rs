@@ -221,7 +221,7 @@ fn updates(bob: &Store, room: &str) -> Vec<Vec<u8>> {
 
 /// Whether bob's store holds a message with `text`.
 fn stored(bob: &Store, text: &str) -> bool {
-    bob.state().messages.values().any(|m| m.body == text)
+    bob.state().messages().values().any(|m| m.body == text)
 }
 
 /// A sync of bob's that must succeed and report no problem.
@@ -857,7 +857,7 @@ async fn an_invite_behind_a_waiting_commit_fetches_no_key_package() {
 /// The active one-to-one rooms bob's records have, by URI.
 fn direct_rooms(bob: &Store) -> Vec<String> {
     bob.state()
-        .rooms
+        .rooms()
         .values()
         .filter(|room| room.direct && room.status == RoomStatus::Active)
         .map(|room| room.uri.clone())
@@ -1038,7 +1038,7 @@ async fn create_room_stops_at_a_queued_invite() {
         fetched + 1,
         "carol's KeyPackage not fetched"
     );
-    let rooms: Vec<_> = bob.state().rooms.values().cloned().collect();
+    let rooms: Vec<_> = bob.state().rooms().values().cloned().collect();
     assert_eq!(rooms.len(), 1, "the room is recorded: {rooms:?}");
     let room = rooms[0].uri.clone();
     assert_eq!(rooms[0].name.as_deref(), Some("G"));
@@ -1048,7 +1048,7 @@ async fn create_room_stops_at_a_queued_invite() {
     let participants = bob.agent().lock().await.participants(&room).unwrap();
     assert!(participants.iter().any(|u| u == ALICE), "{participants:?}");
     assert!(!participants.iter().any(|u| u == CAROL), "{participants:?}");
-    assert_eq!(bob.state().rooms.len(), 1);
+    assert_eq!(bob.state().rooms().len(), 1);
     same_epoch(&bob, &mut alice, &server, &room).await;
 }
 

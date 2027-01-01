@@ -106,7 +106,7 @@ fn find<C: Caller + Send>(caller: &mut C, wanted: &Wanted) -> (Vec<Found>, usize
     let state = store.state();
     let mut found = Vec::new();
     let mut total = 0;
-    for message in state.messages.values() {
+    for message in state.messages().values() {
         let versions = || message.mimi_id.iter().chain(&message.aliases);
         let matched = match wanted {
             Wanted::Msgid(ulid) => {
@@ -132,7 +132,7 @@ fn find<C: Caller + Send>(caller: &mut C, wanted: &Wanted) -> (Vec<Found>, usize
                 sender_msg_id: message.sender_msg_id.clone(),
                 mimi_id: message.mimi_id,
                 version,
-                room_uri: state.rooms.get(&message.room).map(|r| r.uri.clone()),
+                room_uri: state.rooms().get(&message.room).map(|r| r.uri.clone()),
                 sender: message.sender.clone(),
                 accepted_at: message.accepted_at,
                 deleted: message.deleted.as_ref().map(|d| (d.at, d.for_all)),

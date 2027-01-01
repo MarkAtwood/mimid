@@ -115,7 +115,7 @@ async fn provider_down(server: &Server) {
 fn records(store: &Store, text: &str) -> Vec<mimid_agent_store::record::Message> {
     store
         .state()
-        .messages
+        .messages()
         .values()
         .filter(|m| m.body == text)
         .cloned()
@@ -331,7 +331,7 @@ async fn a_queued_message_changed_before_delivery_is_shown_on_other_connections(
     );
     until_store("the queued message", &alice.store, |s| {
         s.state()
-            .messages
+            .messages()
             .values()
             .any(|m| m.body == text && m.delivery == Delivery::Pending)
     })
@@ -339,7 +339,7 @@ async fn a_queued_message_changed_before_delivery_is_shown_on_other_connections(
     let key = alice
         .store
         .state()
-        .messages
+        .messages()
         .values()
         .find(|m| m.body == text)
         .unwrap()
@@ -366,7 +366,7 @@ async fn a_queued_message_changed_before_delivery_is_shown_on_other_connections(
     until_store("the reaction on the queued message", &alice.store, |s| {
         s.last_seq() > before
             && s.state()
-                .messages
+                .messages()
                 .get(&key)
                 .is_some_and(|m| m.reactions.iter().any(|r| r.key == "queued-reaction"))
     })
@@ -381,7 +381,7 @@ async fn a_queued_message_changed_before_delivery_is_shown_on_other_connections(
     provider_back(&server, &alice).await;
     until_store("the queued message delivered", &alice.store, |s| {
         s.state()
-            .messages
+            .messages()
             .get(&key)
             .is_some_and(|m| m.delivery.is_delivered())
             && s.changes_since(before).is_ok_and(|changes| {
@@ -412,7 +412,7 @@ async fn a_queued_message_changed_before_delivery_is_shown_on_other_connections(
             m.command == "TAGMSG" && m.tags.get("+draft/react").is_some_and(|r| r == "🎉")
         })
         .await;
-    let msgid = alice.store.state().messages[&key].sender_msg_id.clone();
+    let msgid = alice.store.state().messages()[&key].sender_msg_id.clone();
     assert_eq!(reaction.tags.get("+draft/reply"), Some(&msgid));
 
     alice.stop().await;
@@ -443,7 +443,7 @@ async fn failed_syncs(server: &Server, alice: &Running, count: usize) {
 fn notices(store: &Store, text: &str) -> usize {
     store
         .state()
-        .messages
+        .messages()
         .values()
         .filter(|m| m.sender == Sender::Agent && m.body.contains(text))
         .count()
@@ -561,11 +561,11 @@ async fn the_user_is_told_once_that_the_provider_is_unreachable_and_once_that_it
 /// alice's record of message `key` and bob's of the same message, found
 /// by its first MIMI message ID.
 fn both_of(alice: &Running, bob: &Running, key: &str) -> (Message, Option<Message>) {
-    let mine = alice.store.state().messages[key].clone();
+    let mine = alice.store.state().messages()[key].clone();
     let theirs = bob
         .store
         .state()
-        .messages
+        .messages()
         .values()
         .find(|m| m.mimi_id == mine.mimi_id)
         .cloned();
@@ -688,10 +688,14 @@ async fn edits_reactions_and_retractions_with_the_provider_down_are_applied_once
     // Applied to alice's records at once.
     {
         let state = alice.store.state();
-        assert_eq!(state.messages[&keys[0]].body, "edited");
-        assert!(state.messages[&keys[0]].reactions.is_empty());
-        assert_eq!(state.messages[&keys[1]].reactions.len(), 1);
-        assert!(state.messages[&keys[2]].deleted.is_some_and(|d| d.for_all));
+        assert_eq!(state.messages()[&keys[0]].body, "edited");
+        assert!(state.messages()[&keys[0]].reactions.is_empty());
+        assert_eq!(state.messages()[&keys[1]].reactions.len(), 1);
+        assert!(
+            state.messages()[&keys[2]]
+                .deleted
+                .is_some_and(|d| d.for_all)
+        );
     }
 
     provider_back(&server, &alice).await;
@@ -771,7 +775,7 @@ async fn a_queued_retraction_of_a_deleted_message_is_still_sent() {
         !records(s, "deleted, then retracted").is_empty()
     })
     .await;
-    let mimi_id = alice.store.state().messages[&key].mimi_id;
+    let mimi_id = alice.store.state().messages()[&key].mimi_id;
 
     provider_down(&server).await;
     let (_, outcome) = alice
@@ -789,12 +793,12 @@ async fn a_queued_retraction_of_a_deleted_message_is_still_sent() {
     provider_back(&server, &alice).await;
     until_store("bob to see the retraction", &bob.store, |s| {
         s.state()
-            .messages
+            .messages()
             .values()
             .any(|m| m.mimi_id == mimi_id && m.deleted.is_some())
     })
     .await;
-    assert!(!alice.store.state().messages.contains_key(&key));
+    assert!(!alice.store.state().messages().contains_key(&key));
     assert_eq!(notices(&alice.store, REFUSED), 0);
 
     alice.stop().await;
@@ -861,7 +865,7 @@ async fn a_refused_retraction_of_a_deleted_message_is_not_undone() {
     })
     .await;
 
-    assert!(!alice.store.state().messages.contains_key(&key));
+    assert!(!alice.store.state().messages().contains_key(&key));
     assert_eq!(
         notices(&alice.store, REFUSED),
         0,
@@ -899,10 +903,10 @@ async fn a_queued_message_the_hub_refuses_when_sent_again_is_failed() {
         .as_str()
         .unwrap()
         .to_owned();
-    let uri = bob.store.state().rooms[&chat_b].uri.clone();
+    let uri = bob.store.state().rooms()[&chat_b].uri.clone();
     let room_of = |s: &Store| {
         s.state()
-            .rooms
+            .rooms()
             .values()
             .find(|r| r.uri == uri)
             .map(|r| r.key.clone())
@@ -930,7 +934,7 @@ async fn a_queued_message_the_hub_refuses_when_sent_again_is_failed() {
     alice.store.sync_wanted().notify_one();
     until_store("the queued message failed", &alice.store, |s| {
         s.state()
-            .messages
+            .messages()
             .get(&key)
             .is_some_and(|m| m.delivery == Delivery::Failed)
     })
@@ -958,7 +962,7 @@ async fn a_queued_message_the_hub_refuses_when_sent_again_is_failed() {
 
 /// The role bob holds in the record of room `chat` in `store`.
 fn bob_role(store: &Store, chat: &str) -> Option<u32> {
-    store.state().rooms[chat]
+    store.state().rooms()[chat]
         .participants
         .iter()
         .find(|p| p.user == BOB)
@@ -989,7 +993,7 @@ async fn a_role_change_with_the_provider_down_is_made_once() {
         .as_str()
         .unwrap()
         .to_owned();
-    let uri = alice.store.state().rooms[&chat_a].uri.clone();
+    let uri = alice.store.state().rooms()[&chat_a].uri.clone();
     let epoch = alice.store.agent().lock().await.epoch(&uri).unwrap();
     let before = bob_role(&alice.store, &chat_a);
     assert_eq!(bob_role(&bob.store, &chat_b), before);
@@ -1098,7 +1102,7 @@ async fn room_at_bobs_hub(alice: &Running, bob: &Running, invite: &[&str]) -> (S
     let uri = room.uri.clone();
     let room_of = |s: &Store| {
         s.state()
-            .rooms
+            .rooms()
             .values()
             .find(|r| r.uri == uri)
             .map(|r| r.key.clone())
@@ -1158,7 +1162,7 @@ async fn queued_edits_reactions_and_retractions_the_hub_refuses_are_undone() {
             && !records(s, "to retract").is_empty()
     })
     .await;
-    let liked_before = alice.store.state().messages[&keys[0]].reactions.clone();
+    let liked_before = alice.store.state().messages()[&keys[0]].reactions.clone();
 
     provider_down(&a).await;
     alice
@@ -1189,15 +1193,15 @@ async fn queued_edits_reactions_and_retractions_the_hub_refuses_are_undone() {
     .await;
     {
         let state = alice.store.state();
-        let edited = &state.messages[&keys[0]];
+        let edited = &state.messages()[&keys[0]];
         assert_eq!(edited.body, "to edit", "{edited:#?}");
         assert!(edited.edit_history.is_empty(), "{edited:#?}");
         assert_eq!(edited.edited_at, None, "{edited:#?}");
         assert!(edited.aliases.is_empty(), "{edited:#?}");
         assert_eq!(edited.reactions, liked_before, "{edited:#?}");
-        let reacted = &state.messages[&keys[1]];
+        let reacted = &state.messages()[&keys[1]];
         assert!(reacted.reactions.is_empty(), "{reacted:#?}");
-        let retracted = &state.messages[&keys[2]];
+        let retracted = &state.messages()[&keys[2]];
         assert_eq!(retracted.body, "to retract", "{retracted:#?}");
         assert_eq!(retracted.deleted, None, "{retracted:#?}");
         assert!(retracted.aliases.is_empty(), "{retracted:#?}");
@@ -1212,7 +1216,7 @@ async fn queued_edits_reactions_and_retractions_the_hub_refuses_are_undone() {
             alice
                 .store
                 .state()
-                .messages
+                .messages()
                 .values()
                 .any(|m| m.sender == Sender::Agent
                     && m.body.contains(REFUSED)
@@ -1289,7 +1293,7 @@ async fn a_refused_take_back_of_a_reaction_read_back_late_leaves_one_reaction() 
             .is_some_and(|m| m.reactions.len() == 1)
     })
     .await;
-    let liked_before = alice.store.state().messages[&key].reactions.clone();
+    let liked_before = alice.store.state().messages()[&key].reactions.clone();
     assert_eq!(liked_before.len(), 1, "{liked_before:#?}");
     assert_eq!(liked_before[0].key, liked, "{liked_before:#?}");
 
@@ -1307,7 +1311,7 @@ async fn a_refused_take_back_of_a_reaction_read_back_late_leaves_one_reaction() 
         notices(s, REFUSED) == 1
     })
     .await;
-    let liked_after = alice.store.state().messages[&key].reactions.clone();
+    let liked_after = alice.store.state().messages()[&key].reactions.clone();
     assert_eq!(liked_after, liked_before);
     assert!(alice.store.state().queued_changes.is_empty());
 
@@ -1389,7 +1393,7 @@ async fn changes_read_back_late(
         },
     )
     .await;
-    let liked_before = alice.store.state().messages[&keys[3]].reactions.clone();
+    let liked_before = alice.store.state().messages()[&keys[3]].reactions.clone();
     assert_eq!(liked_before.len(), 1, "{liked_before:#?}");
 
     provider_lost(a, alice).await;
@@ -1463,8 +1467,8 @@ async fn queued_changes_refused_after_a_late_read_back_are_undone_once() {
     }
     {
         let state = alice.store.state();
-        assert!(state.messages[&keys[2]].reactions.is_empty());
-        assert_eq!(state.messages[&keys[3]].reactions, liked_before);
+        assert!(state.messages()[&keys[2]].reactions.is_empty());
+        assert_eq!(state.messages()[&keys[3]].reactions, liked_before);
         assert!(state.queued_changes.is_empty());
     }
 
@@ -1535,8 +1539,8 @@ async fn queued_changes_taken_after_a_late_read_back_are_applied_once() {
     }
     {
         let state = alice.store.state();
-        assert_eq!(state.messages[&keys[2]].reactions.len(), 1);
-        assert!(state.messages[&keys[3]].reactions.is_empty());
+        assert_eq!(state.messages()[&keys[2]].reactions.len(), 1);
+        assert!(state.messages()[&keys[3]].reactions.is_empty());
     }
 
     alice.stop().await;
@@ -1624,10 +1628,10 @@ async fn alice_ends_as_bob(
         !records(s, after).is_empty()
     })
     .await;
-    let mimi_id = alice.store.state().messages[key].mimi_id;
+    let mimi_id = alice.store.state().messages()[key].mimi_id;
     until_store("bob's record as the hub left it", &bob.store, |s| {
         s.state()
-            .messages
+            .messages()
             .values()
             .any(|m| m.mimi_id == mimi_id && m.deleted.is_some() == retracted)
     })
@@ -1668,7 +1672,7 @@ async fn a_peers_reaction_before_a_queued_retraction_the_hub_takes_is_dropped() 
     a.push.refuse(false);
     alice.store.sync_wanted().notify_one();
     alice_ends_as_bob(&alice, &bob, &chat_b, &key, true).await;
-    assert!(alice.store.state().messages[&key].reactions.is_empty());
+    assert!(alice.store.state().messages()[&key].reactions.is_empty());
 
     alice.stop().await;
     bob.stop().await;
@@ -1695,7 +1699,7 @@ async fn a_peers_reaction_before_a_queued_retraction_the_hub_refuses_is_kept() {
     })
     .await;
     alice_ends_as_bob(&alice, &bob, &chat_b, &key, false).await;
-    let record = alice.store.state().messages[&key].clone();
+    let record = alice.store.state().messages()[&key].clone();
     assert_eq!(record.body, LIKED, "{record:#?}");
     assert_eq!(record.reactions.len(), 1, "{record:#?}");
     assert_eq!(record.reactions[0].sender, BOB_B, "{record:#?}");
@@ -1720,7 +1724,7 @@ async fn a_peers_reaction_read_after_an_accepted_retraction_it_preceded_is_dropp
     drop(held);
 
     alice_ends_as_bob(&alice, &bob, &chat_b, &key, true).await;
-    assert!(alice.store.state().messages[&key].reactions.is_empty());
+    assert!(alice.store.state().messages()[&key].reactions.is_empty());
 
     alice.stop().await;
     bob.stop().await;
@@ -1745,7 +1749,7 @@ async fn a_reaction_the_hub_accepts_after_a_retraction_is_dropped_on_every_devic
     let (chat_b, chat_a) = room_at_bobs_hub(&alice, &bob, &[ALICE, CAROL]).await;
     // carol's joining moves the room on; alice's message waits for it.
     until_store("alice to see carol join", &alice.store, |s| {
-        s.state().rooms[&chat_a]
+        s.state().rooms()[&chat_a]
             .participants
             .iter()
             .any(|p| p.user == CAROL)
@@ -1798,11 +1802,11 @@ async fn a_reaction_the_hub_accepts_after_a_retraction_is_dropped_on_every_devic
         )
         .await;
     }
-    let mimi_id = alice.store.state().messages[&key].mimi_id;
+    let mimi_id = alice.store.state().messages()[&key].mimi_id;
     let record_of = |store: &Store| {
         store
             .state()
-            .messages
+            .messages()
             .values()
             .find(|m| m.mimi_id == mimi_id)
             .cloned()
@@ -1864,7 +1868,7 @@ async fn a_refused_queued_retraction_restores_a_reaction_made_meanwhile() {
     })
     .await;
     alice_ends_as_bob(&alice, &bob, &chat_b, &key, false).await;
-    let record = alice.store.state().messages[&key].clone();
+    let record = alice.store.state().messages()[&key].clone();
     assert_eq!(record.body, LIKED, "{record:#?}");
     assert_eq!(record.reactions.len(), 1, "{record:#?}");
     assert_eq!(record.reactions[0].sender, BOB_B, "{record:#?}");
@@ -1879,7 +1883,7 @@ const CAROL: &str = "mimi://a.example/u/carol";
 
 /// The role `user` holds in the record of room `chat` in `store`.
 fn role_of(store: &Store, chat: &str, user: &str) -> Option<u32> {
-    store.state().rooms[chat]
+    store.state().rooms()[chat]
         .participants
         .iter()
         .find(|p| p.user == user)
@@ -1943,7 +1947,7 @@ async fn queued_unban_refused(late: bool) {
         .await
         .expect("alice bans carol");
     until_store("bob to see the ban", &bob.store, |s| {
-        s.state().bans.values().any(|b| b.user == CAROL)
+        s.state().bans().values().any(|b| b.user == CAROL)
     })
     .await;
 
@@ -1959,16 +1963,16 @@ async fn queued_unban_refused(late: bool) {
         .expect("a queued unban is not an error")
         .expect("the ban's record");
     assert_eq!(outcome, Outcome::Queued);
-    assert!(!alice.store.state().bans.contains_key(&ban.key));
+    assert!(!alice.store.state().bans().contains_key(&ban.key));
     drop(held);
 
     refuse_on_resend(&a, &alice, &bob, &chat_b).await;
     until_store("the ban back", &alice.store, |s| {
         let state = s.state();
-        state.lifted_bans.is_empty() && state.bans.values().any(|b| b.user == CAROL)
+        state.lifted_bans.is_empty() && state.bans().values().any(|b| b.user == CAROL)
     })
     .await;
-    let bans: Vec<_> = alice.store.state().bans.values().cloned().collect();
+    let bans: Vec<_> = alice.store.state().bans().values().cloned().collect();
     assert_eq!(bans.len(), 1, "{bans:#?}");
     assert_eq!(bans[0].key, ban.key, "{bans:#?}");
     assert_eq!(bans[0].reason.as_deref(), Some("spam"), "{bans:#?}");

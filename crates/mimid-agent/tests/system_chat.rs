@@ -690,7 +690,7 @@ async fn ask(client: &Client, chat: &str, text: &str) -> String {
 fn active(store: &mimid_agent_store::Store, uri: &str) -> Option<String> {
     store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|r| r.uri == uri && r.status == mimid_agent_store::record::RoomStatus::Active)
         .map(|r| r.key.clone())
@@ -774,7 +774,7 @@ async fn the_room_commands_work_in_the_system_chat() {
         )
     );
     assert_eq!(
-        alice.store.state().rooms[&deck.key].message_expiry_seconds,
+        alice.store.state().rooms()[&deck.key].message_expiry_seconds,
         Some(7200)
     );
     assert_eq!(
@@ -786,7 +786,7 @@ async fn the_room_commands_work_in_the_system_chat() {
         format!("{uri} \"deck\": messages are kept")
     );
     assert_eq!(
-        alice.store.state().rooms[&deck.key].message_expiry_seconds,
+        alice.store.state().rooms()[&deck.key].message_expiry_seconds,
         None
     );
 
@@ -798,7 +798,7 @@ async fn the_room_commands_work_in_the_system_chat() {
     );
     until_store("bob's burn-on-read message", &bob.store, |s| {
         s.state()
-            .messages
+            .messages()
             .values()
             .any(|m| m.body == "read  once" && m.expiry.burn_on_read)
     })
@@ -813,7 +813,7 @@ async fn the_room_commands_work_in_the_system_chat() {
     .await;
     assert!(called.starts_with("sent to "), "{called}");
     until_store("bob's call", &bob.store, |s| {
-        s.state().messages.values().any(|m| {
+        s.state().messages().values().any(|m| {
             m.calls
                 .iter()
                 .any(|c| c.url == "https://meet.example/abc" && c.description == "stand up")
@@ -838,7 +838,7 @@ async fn the_room_commands_work_in_the_system_chat() {
     }
     until_store("bob's two lines at alice", &alice.store, |s| {
         s.state()
-            .messages
+            .messages()
             .values()
             .filter(|m| m.body.starts_with("spam ") && m.mimi_id.is_some())
             .count()
@@ -849,7 +849,7 @@ async fn the_room_commands_work_in_the_system_chat() {
         let state = alice.store.state();
         let of = |body: &str| {
             state
-                .messages
+                .messages()
                 .values()
                 .find(|m| m.body == body)
                 .unwrap()
@@ -903,10 +903,10 @@ async fn the_room_commands_work_in_the_system_chat() {
         .await;
     let sent = sent["id"].as_str().unwrap().to_owned();
     until_store("the file accepted", &alice.store, |s| {
-        s.state().messages[&sent].delivery.is_delivered()
+        s.state().messages()[&sent].delivery.is_delivered()
     })
     .await;
-    let file_msgid = alice.store.state().messages[&sent].sender_msg_id.clone();
+    let file_msgid = alice.store.state().messages()[&sent].sender_msg_id.clone();
     let linked = ask(&client, &chat, &format!("link {uri} {file_msgid}")).await;
     let url = linked
         .lines()
@@ -928,7 +928,7 @@ async fn the_room_commands_work_in_the_system_chat() {
     );
     until_store("bob kicked", &bob.store, |s| active(s, &uri).is_none()).await;
     let participant = |s: &mimid_agent_store::Store| {
-        s.state().rooms[&deck.key]
+        s.state().rooms()[&deck.key]
             .participants
             .iter()
             .any(|p| p.user == BOB)
@@ -992,13 +992,13 @@ async fn edit_works_in_the_system_chat() {
         .await
         .unwrap();
     until_store("bob's line at alice's", &alice.store, |s| {
-        s.state().messages.values().any(|m| m.body == "bob's")
+        s.state().messages().values().any(|m| m.body == "bob's")
     })
     .await;
     let at = |store: &mimid_agent_store::Store, msgid: &str| {
         store
             .state()
-            .messages
+            .messages()
             .values()
             .find(|m| m.sender_msg_id == msgid)
             .cloned()
@@ -1075,7 +1075,7 @@ async fn real_time_calls_work_in_the_system_chat_except_for_the_media_secret() {
     let call = alice
         .store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|room| room.uri == call_uri && room.call)
         .cloned()

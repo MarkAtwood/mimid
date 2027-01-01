@@ -165,8 +165,8 @@ impl From<QueuedSelfState> for StoredSelfState {
 /// not a room record, or no message up to the position has a MessageId.
 #[must_use]
 pub fn read_op(state: &State, position: &ReadPosition, read_at: u64) -> Option<Read> {
-    let room = state.rooms.get(&position.room)?;
-    let last = state.messages.get(position.message.as_ref()?)?;
+    let room = state.rooms().get(&position.room)?;
+    let last = state.messages().get(position.message.as_ref()?)?;
     let upto = (last.accepted_at, last.seq);
     // The last message up to the position that has one, found by walking
     // the room's history index back from the position rather than every

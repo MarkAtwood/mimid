@@ -121,7 +121,7 @@ async fn settle(server: &Server, what: &str, stores: &[&Store], mut ready: impl 
 fn name_of(store: &Store, user: &str) -> Option<String> {
     let state = store.state();
     let key = state.person_of_user(user)?;
-    state.people.get(key)?.display_name.clone()
+    state.people().get(key)?.display_name.clone()
 }
 
 fn key_of(store: &Store, user: &str) -> String {
@@ -129,7 +129,7 @@ fn key_of(store: &Store, user: &str) -> String {
 }
 
 fn told_name_replaced(store: &Store) -> bool {
-    store.state().messages.values().any(|m| {
+    store.state().messages().values().any(|m| {
         m.notice
             .as_ref()
             .is_some_and(|k| matches!(k, NoticeKind::NameReplaced { .. }))

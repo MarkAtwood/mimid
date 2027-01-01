@@ -450,7 +450,7 @@ async fn a_burn_on_read_line_across_providers() {
     let holds = |store: &mimid_agent_store::Store| {
         store
             .state()
-            .messages
+            .messages()
             .values()
             .any(|m| m.body == "read once")
     };
@@ -537,7 +537,7 @@ async fn summon_and_a_peers_ctcp_across_providers() {
     let room = bob
         .store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|r| r.name.as_deref() == Some("x"))
         .map(|r| r.key.clone())

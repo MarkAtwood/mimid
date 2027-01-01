@@ -35,7 +35,7 @@ const CAROL_B: &str = "mimi://b.example/u/carol";
 fn record(store: &Store, uri: &str) -> Option<Room> {
     store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|room| room.uri == uri)
         .cloned()

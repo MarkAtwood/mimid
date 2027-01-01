@@ -71,7 +71,7 @@ impl AgentChat {
             let held = self
                 .store
                 .state()
-                .messages
+                .messages()
                 .get(id.as_ref())
                 .is_some_and(|m| m.reactions.iter().any(|r| r.key == reaction));
             if held {

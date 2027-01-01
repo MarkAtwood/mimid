@@ -129,7 +129,7 @@ pub(super) fn room_named<C: Caller + Send>(
             // The state is not locked while the caller answers.
             let found = store
                 .state()
-                .rooms
+                .rooms()
                 .values()
                 .find(|r| status_ok(r.status) && scan::room_uri(&r.uri).as_ref() == Some(&uri))
                 .map(|r| r.key.clone());
@@ -168,7 +168,7 @@ pub(super) fn room_named<C: Caller + Send>(
     };
     let (uri, status) = store
         .state()
-        .rooms
+        .rooms()
         .get(&key)
         .map(|r| (r.uri.clone(), r.status))?;
     Some((key, uri, status))
@@ -180,7 +180,7 @@ fn unplugged_direct_room(store: &crate::Store, user: &str) -> Option<Key> {
     let state = store.state();
     let me = state.user.clone();
     let mut keys: Vec<&Key> = state
-        .rooms
+        .rooms()
         .values()
         .filter(|r| r.status != RoomStatus::Active && r.direct_peer(&me) == Some(user))
         .map(|r| &r.key)
@@ -228,7 +228,7 @@ pub(super) async fn unplug<C: Caller + Send>(caller: &mut C, name: &str) {
     let direct = caller
         .store()
         .state()
-        .rooms
+        .rooms()
         .get(&key)
         .is_some_and(|r| r.direct);
     let by_user = scan::room_uri(name).is_none()

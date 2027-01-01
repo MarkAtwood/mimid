@@ -391,7 +391,7 @@ pub(super) async fn access<C: Caller + Send>(
     let store = caller.store();
     let record = store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|r| r.status == RoomStatus::Active && scan::room_uri(&r.uri).as_ref() == Some(&uri))
         .cloned();

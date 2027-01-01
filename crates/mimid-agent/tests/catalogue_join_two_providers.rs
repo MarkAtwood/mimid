@@ -128,7 +128,7 @@ fn met(bob: &Store, uri: &str) {
 fn room_key(store: &Store, uri: &str) -> Option<String> {
     store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|room| room.uri == uri)
         .map(|room| room.key.clone())
@@ -138,7 +138,7 @@ fn room_key(store: &Store, uri: &str) -> Option<String> {
 fn participants(store: &Store, uri: &str) -> Vec<Participant> {
     store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|room| room.uri == uri)
         .map(|room| room.participants.clone())
@@ -149,7 +149,7 @@ fn participants(store: &Store, uri: &str) -> Vec<Participant> {
 fn has_message(store: &Store, sender: &str, body: &str) -> bool {
     store
         .state()
-        .messages
+        .messages()
         .values()
         .any(|m| m.body == body && m.sender == Sender::User(sender.to_owned()))
 }

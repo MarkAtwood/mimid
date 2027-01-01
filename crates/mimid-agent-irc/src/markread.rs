@@ -38,11 +38,11 @@ impl Session {
     /// the message it names: (position key, `(accepted_at, seq)`).
     fn read_position(&self, room: &str) -> Option<(Key, Option<(u64, u64)>)> {
         let state = self.shared.store.state();
-        let position = state.read_positions.values().find(|p| p.room == room)?;
+        let position = state.read_positions().values().find(|p| p.room == room)?;
         let order = position
             .message
             .as_ref()
-            .and_then(|m| state.messages.get(m))
+            .and_then(|m| state.messages().get(m))
             .map(|m| (m.accepted_at, m.seq));
         Some((position.key.clone(), order))
     }
@@ -160,12 +160,12 @@ impl Session {
         }
         let room = {
             let state = self.shared.store.state();
-            let Some(position) = state.read_positions.get(key) else {
+            let Some(position) = state.read_positions().get(key) else {
                 return;
             };
             // The marker of a room is its first position's.
             match state
-                .read_positions
+                .read_positions()
                 .values()
                 .find(|p| p.room == position.room)
             {

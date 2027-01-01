@@ -174,7 +174,7 @@ async fn a_contact_whose_identity_is_not_a_mimi_user_uri_is_refused() {
         );
     }
     assert!(
-        alice.chat.store().state().people.is_empty(),
+        alice.chat.store().state().people().is_empty(),
         "no refused identity made a Person"
     );
     let listed = alice.call("ChatContact/get", json!({"ids": null})).await;
@@ -198,7 +198,7 @@ async fn a_contact_whose_identity_is_not_a_mimi_user_uri_is_refused() {
             .chat
             .store()
             .state()
-            .people
+            .people()
             .values()
             .any(|p| p.user == BOB),
         "a Person for {BOB}"

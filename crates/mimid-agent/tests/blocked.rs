@@ -118,7 +118,7 @@ async fn a_block_is_a_record_that_survives_a_restart() {
     let person = alice
         .store
         .state()
-        .people
+        .people()
         .get(&bob_id)
         .map(|person| person.blocked);
     assert_eq!(person, Some(true), "the record carries the block");

@@ -332,7 +332,7 @@ async fn on_behalf_of_through_jmap_and_irc() {
         .bob
         .store
         .state()
-        .rooms
+        .rooms()
         .values()
         .next()
         .unwrap()
@@ -529,7 +529,7 @@ async fn destroying_a_direct_chat_hides_it_until_the_next_message() {
         |store| {
             store
                 .state()
-                .messages
+                .messages()
                 .values()
                 .any(|m| m.body == "a later write")
         },

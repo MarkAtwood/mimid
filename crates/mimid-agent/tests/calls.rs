@@ -95,8 +95,8 @@ impl Side {
     /// The URI of the one room.
     fn room(&self) -> String {
         let state = self.store().state();
-        assert_eq!(state.rooms.len(), 1);
-        state.rooms.values().next().unwrap().uri.clone()
+        assert_eq!(state.rooms().len(), 1);
+        state.rooms().values().next().unwrap().uri.clone()
     }
 
     /// The JMAP id of the one Chat.
@@ -119,7 +119,7 @@ impl Side {
     fn record(&self, id: &str) -> Message {
         self.store()
             .state()
-            .messages
+            .messages()
             .values()
             .find(|m| m.sender_msg_id == id)
             .cloned()
@@ -229,7 +229,7 @@ async fn calls_both_ways(alice: &mut Side, bob: &mut Side) {
     );
     assert_eq!(record.body, "");
     assert!(record.attachments.is_empty());
-    assert!(bob.store().state().pending_attachments.is_empty());
+    assert!(bob.store().state().pending_attachments().is_empty());
     let message = bob.message(&id).await;
     assert_eq!(message["actions"], action, "{message:#}");
     assert_eq!(message["body"], json!(""));

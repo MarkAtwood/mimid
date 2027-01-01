@@ -456,11 +456,11 @@ fn downgrade_warning(nick: &str) -> [String; 3] {
 fn person_and_devices(store: &Store, user: &str) -> (Option<Person>, Vec<DeviceShown>) {
     let state = store.state();
     let person = state
-        .people
+        .people()
         .values()
         .find(|p| normalized_uri(&p.user) == user)
         .cloned();
-    let devices = devices_of(state.clients.values(), person.as_ref(), user);
+    let devices = devices_of(state.clients().values(), person.as_ref(), user);
     (person, devices)
 }
 

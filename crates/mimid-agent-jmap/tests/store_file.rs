@@ -568,7 +568,7 @@ async fn read_at_and_a_reaction_in_one_patch_reach_the_store() {
     assert!(answer["updated"].get(&id).is_some(), "{answer}");
 
     let store = bob.chat.store();
-    let record = store.state().messages[&id].clone();
+    let record = store.state().messages()[&id].clone();
     assert_eq!(record.read_at, Some(at), "{record:?}");
     assert!(record.reactions.iter().any(|r| r.key == "r1"), "{record:?}");
     assert_eq!(store.next_expiry(), Some(at + 3_600_000));
@@ -612,7 +612,7 @@ async fn deleted_at_and_a_reaction_in_one_patch_reach_the_store() {
     assert!(answer["updated"].get(&id).is_some(), "{answer}");
 
     let store = bob.chat.store();
-    let record = store.state().messages[&id].clone();
+    let record = store.state().messages()[&id].clone();
     let deletion = record.deleted.as_ref().expect("the deletion is recorded");
     assert_eq!(deletion.at, at, "{record:?}");
     assert!(!deletion.for_all, "{record:?}");
@@ -660,7 +660,7 @@ async fn deleted_at_beside_an_edit_and_a_reaction_is_recorded() {
 
     let store = bob.chat.store();
     let state = store.state();
-    let record = &state.messages[&id];
+    let record = &state.messages()[&id];
     let deletion = record.deleted.as_ref().expect("the deletion is recorded");
     assert_eq!(deletion.at, at, "{record:?}");
     assert!(!deletion.for_all, "{record:?}");
@@ -698,7 +698,7 @@ async fn a_content_only_patch_leaves_local_read_and_deletion_unset() {
 
     let store = bob.chat.store();
     let state = store.state();
-    let record = &state.messages[&id];
+    let record = &state.messages()[&id];
     assert_eq!(record.read_at, None, "{record:?}");
     assert!(record.deleted.is_none(), "{record:?}");
     assert!(record.reactions.iter().any(|r| r.key == "r1"), "{record:?}");
@@ -734,7 +734,7 @@ async fn read_at_on_a_burn_on_read_message_still_burns_it() {
         "{answer}"
     );
     assert!(bob.all("Message").await.is_empty());
-    assert!(!bob.chat.store().state().messages.contains_key(&id));
+    assert!(!bob.chat.store().state().messages().contains_key(&id));
 }
 
 /// A reaction and an edit in one patch are two writes, in that order.
@@ -758,7 +758,7 @@ async fn a_reaction_is_sent_before_a_refused_edit() {
     {
         let store = bob.chat.store();
         let mut state = store.state();
-        state.messages.get_mut(&id).unwrap().aliases =
+        state.message_mut(&id).unwrap().aliases =
             (0..MAX_ALIASES).map(|n| Octets([n as u8; 32])).collect();
     }
 
@@ -775,7 +775,7 @@ async fn a_reaction_is_sent_before_a_refused_edit() {
 
     let store = bob.chat.store();
     let state = store.state();
-    let record = &state.messages[&id];
+    let record = &state.messages()[&id];
     assert!(record.reactions.iter().any(|r| r.key == "r1"), "{record:?}");
     assert_eq!(record.body, "mine", "the edit was not applied");
 }
@@ -810,7 +810,7 @@ async fn local_read_state_is_recorded_when_a_combined_content_write_fails() {
     {
         let store = bob.chat.store();
         let mut state = store.state();
-        state.messages.get_mut(&id).unwrap().aliases =
+        state.message_mut(&id).unwrap().aliases =
             (0..MAX_ALIASES).map(|n| Octets([n as u8; 32])).collect();
     }
     let read_at = "2026-12-04T10:00:00Z";
@@ -831,7 +831,7 @@ async fn local_read_state_is_recorded_when_a_combined_content_write_fails() {
 
     let store = bob.chat.store();
     let state = store.state();
-    let record = &state.messages[&id];
+    let record = &state.messages()[&id];
     assert_eq!(record.read_at, Some(at), "{record:?}");
     assert!(record.reactions.iter().any(|r| r.key == "r1"), "{record:?}");
 }
@@ -859,7 +859,7 @@ async fn a_failed_retraction_leaves_the_message_undeleted_locally() {
     {
         let store = bob.chat.store();
         let mut state = store.state();
-        state.messages.get_mut(&id).unwrap().aliases =
+        state.message_mut(&id).unwrap().aliases =
             (0..MAX_ALIASES).map(|n| Octets([n as u8; 32])).collect();
     }
 
@@ -878,7 +878,7 @@ async fn a_failed_retraction_leaves_the_message_undeleted_locally() {
     assert_eq!(answer["notUpdated"][&id]["type"], "forbidden", "{answer}");
 
     let store = bob.chat.store();
-    let record = store.state().messages[&id].clone();
+    let record = store.state().messages()[&id].clone();
     assert!(record.deleted.is_none(), "{record:?}");
     assert_eq!(record.body, "mine", "{record:?}");
     assert!(record.reactions.iter().any(|r| r.key == "r1"), "{record:?}");
@@ -929,7 +929,7 @@ async fn a_local_deletion_is_recorded_when_a_reaction_is_refused() {
 
     let store = bob.chat.store();
     let state = store.state();
-    let record = &state.messages[&id];
+    let record = &state.messages()[&id];
     let deletion = record.deleted.as_ref().expect("the deletion is recorded");
     assert_eq!(deletion.at, at, "{record:?}");
     assert!(!deletion.for_all, "{record:?}");

@@ -177,7 +177,7 @@ async fn sync_until<T>(
 fn key_of(store: &Store, text: &str) -> Option<Key> {
     store
         .state()
-        .messages
+        .messages()
         .values()
         .find(|m| m.body == text)
         .map(|m| m.key.clone())
@@ -259,7 +259,7 @@ fn linked(bob: &Store, uri: &str, key: &str) -> Sighting {
     let held = sightings(bob, uri);
     assert_eq!(held.len(), 1, "{uri}: {held:?}");
     let sighting = held[0].clone();
-    let received_at = bob.state().messages[key].received_at;
+    let received_at = bob.state().messages()[key].received_at;
     assert_eq!(sighting.kind, SightingKind::Message);
     assert_eq!(sighting.by.as_deref(), Some(ALICE));
     assert_eq!(sighting.message.as_deref(), Some(key));
@@ -312,7 +312,7 @@ async fn links_make_sightings_and_no_deletion_takes_them_back() {
         .unwrap();
     alice.save().await.unwrap();
     sync_until(bob, &pair.changes, "the edit", |s| {
-        (s.state().messages[&plain].body == edited).then_some(())
+        (s.state().messages()[&plain].body == edited).then_some(())
     })
     .await;
     let edit_sighting = sightings(bob, "mimi://hub.example/r/edited");
@@ -355,7 +355,7 @@ async fn links_make_sightings_and_no_deletion_takes_them_back() {
     alice.retract(&alice_key).await.unwrap();
     alice.save().await.unwrap();
     sync_until(bob, &pair.changes, "the retraction", |s| {
-        s.state().messages[&key].deleted.map(|_| ())
+        s.state().messages()[&key].deleted.map(|_| ())
     })
     .await;
     kept.push((uri, before));
@@ -370,7 +370,7 @@ async fn links_make_sightings_and_no_deletion_takes_them_back() {
     let key = pair.send(&format!("see {uri}"), expiry).await;
     let before = linked(bob, &uri, &key);
     assert!(bob.expire_due(deadline).contains(&key));
-    assert!(!bob.state().messages.contains_key(&key));
+    assert!(!bob.state().messages().contains_key(&key));
     kept.push((uri, before));
 
     // Burn-on-read.
@@ -382,7 +382,7 @@ async fn links_make_sightings_and_no_deletion_takes_them_back() {
     let key = pair.send(&format!("see {uri}"), burn).await;
     let before = linked(bob, &uri, &key);
     assert!(bob.mark_read(&key, now_ms()).starts_expiry());
-    assert!(!bob.state().messages.contains_key(&key));
+    assert!(!bob.state().messages().contains_key(&key));
     kept.push((uri, before));
 
     // Delete after read.
@@ -420,7 +420,7 @@ async fn links_make_sightings_and_no_deletion_takes_them_back() {
         .send(&format!("see {uri}"), MessageExpiry::default())
         .await;
     let before = linked(bob, &uri, &key);
-    let arrived = bob.state().messages[&key].received_at;
+    let arrived = bob.state().messages()[&key].received_at;
     assert!(bob.set_message_expiry(&pair.room_b, Some(10)));
     assert!(bob.expire_due(arrived + 10_001).contains(&key));
     kept.push((uri, before));
@@ -555,7 +555,7 @@ async fn a_discoverable_room_is_met_once_with_its_details() {
     sync_until(&bob, &server.changes, "the new subject", |s| {
         let state = s.state();
         let key = state.room_of_uri(&lobby)?;
-        (state.rooms[key].subject.as_deref() == Some("news")).then_some(())
+        (state.rooms()[key].subject.as_deref() == Some("news")).then_some(())
     })
     .await;
     let after = entry(&bob, &lobby).unwrap();

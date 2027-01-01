@@ -134,7 +134,7 @@ impl Session {
         let msgid = text.strip_prefix("msgid=")?;
         let key = self.message_of_msgid(room, msgid)?;
         let state = self.shared.store.state();
-        let m = state.messages.get(&key)?;
+        let m = state.messages().get(&key)?;
         Some(Bound::Message(key, (m.accepted_at, m.seq)))
     }
 
@@ -367,7 +367,7 @@ impl Session {
             let state = self.shared.store.state();
             let names = self.shared.names();
             state
-                .rooms
+                .rooms()
                 .values()
                 .filter(|r| r.status == RoomStatus::Active)
                 .filter_map(|r| {
@@ -466,7 +466,7 @@ fn select(
                 Vec::new()
             };
             if let Bound::Message(key, _) = a
-                && let Some(m) = store.state().messages.get(key)
+                && let Some(m) = store.state().messages().get(key)
                 && before.len() < limit
             {
                 before.push(m.clone());

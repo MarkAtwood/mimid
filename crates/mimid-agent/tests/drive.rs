@@ -93,7 +93,7 @@ async fn a_removed_user_can_be_invited_again_and_a_kicked_one_cannot() {
     let active = |store: &mimid_agent_store::Store| {
         store
             .state()
-            .rooms
+            .rooms()
             .values()
             .any(|room| room.status == mimid_agent_store::record::RoomStatus::Active)
     };
@@ -186,7 +186,7 @@ async fn a_second_device_replaces_the_first() {
     let active = |store: &mimid_agent_store::Store| {
         store
             .state()
-            .rooms
+            .rooms()
             .values()
             .any(|room| room.status == mimid_agent_store::record::RoomStatus::Active)
     };
@@ -246,10 +246,10 @@ async fn a_second_device_replaces_the_first() {
         "the old device to be out of the room",
         &old.store,
         |store| {
-            !store.state().rooms.is_empty()
+            !store.state().rooms().is_empty()
                 && store
                     .state()
-                    .rooms
+                    .rooms()
                     .values()
                     .all(|room| room.status != mimid_agent_store::record::RoomStatus::Active)
         },
@@ -288,7 +288,7 @@ async fn two_people_join_talk_and_are_kicked() {
 
     // bob is in it once his agent has taken the invite.
     common::until_store("bob to be in the room", &bob.store, |store| {
-        !store.state().rooms.is_empty()
+        !store.state().rooms().is_empty()
     })
     .await;
     let rooms = did(&bob_config, b, &["rooms"]).await;
@@ -317,7 +317,7 @@ async fn two_people_join_talk_and_are_kicked() {
             &bob.store
         };
         common::until_store("both messages", store, |store| {
-            store.state().messages.len() >= 2
+            store.state().messages().len() >= 2
         })
         .await;
         let room = if who == "alice" {
@@ -351,7 +351,7 @@ async fn two_people_join_talk_and_are_kicked() {
     common::until_store("bob to be out", &bob.store, |store| {
         store
             .state()
-            .rooms
+            .rooms()
             .values()
             .all(|room| room.status != mimid_agent_store::record::RoomStatus::Active)
     })
@@ -396,7 +396,7 @@ async fn a_dm_is_one_command_with_its_first_message() {
 
     // bob's side has the room and the message.
     common::until_store("bob to have the message", &bob.store, |store| {
-        !store.state().messages.is_empty()
+        !store.state().messages().is_empty()
     })
     .await;
     let rooms = did(&bob_config, bob.addr, &["rooms"]).await;
@@ -429,7 +429,7 @@ async fn a_message_is_edited_retracted_and_reacted_to_by_its_number() {
 
     did(&alice_config, a, &["create", "room", BOB]).await;
     common::until_store("bob to be in the room", &bob.store, |store| {
-        !store.state().rooms.is_empty()
+        !store.state().rooms().is_empty()
     })
     .await;
 
@@ -443,7 +443,7 @@ async fn a_message_is_edited_retracted_and_reacted_to_by_its_number() {
     common::until_store("bob to see the subject", &bob.store, |store| {
         store
             .state()
-            .rooms
+            .rooms()
             .values()
             .any(|room| room.subject.as_deref() == Some("the interop table"))
     })
@@ -457,7 +457,7 @@ async fn a_message_is_edited_retracted_and_reacted_to_by_its_number() {
     common::until_store("bob to see the edit", &bob.store, |store| {
         store
             .state()
-            .messages
+            .messages()
             .values()
             .any(|message| message.body == "after")
     })
@@ -471,7 +471,7 @@ async fn a_message_is_edited_retracted_and_reacted_to_by_its_number() {
     common::until_store("alice to see the reaction", &alice.store, |store| {
         store
             .state()
-            .messages
+            .messages()
             .values()
             .any(|message| !message.reactions.is_empty())
     })
@@ -487,7 +487,7 @@ async fn a_message_is_edited_retracted_and_reacted_to_by_its_number() {
     common::until_store("alice to see it taken back", &alice.store, |store| {
         store
             .state()
-            .messages
+            .messages()
             .values()
             .all(|message| message.reactions.is_empty())
     })
@@ -518,7 +518,7 @@ async fn a_file_is_sent_and_written_out_on_the_other_side() {
 
     did(&alice_config, a, &["create", "room", BOB]).await;
     common::until_store("bob to be in the room", &bob.store, |store| {
-        !store.state().rooms.is_empty()
+        !store.state().rooms().is_empty()
     })
     .await;
 
@@ -541,7 +541,7 @@ async fn a_file_is_sent_and_written_out_on_the_other_side() {
     common::until_store("bob to have the message", &bob.store, |store| {
         store
             .state()
-            .messages
+            .messages()
             .values()
             .any(|message| !message.attachments.is_empty())
     })

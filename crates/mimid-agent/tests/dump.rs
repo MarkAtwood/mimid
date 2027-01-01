@@ -201,7 +201,7 @@ async fn the_groups_view_reads_the_group_a_daemon_is_in() {
     )
     .await;
     common::until_store("alice to be in the room", &alice.store, |store| {
-        !store.state().rooms.is_empty()
+        !store.state().rooms().is_empty()
     })
     .await;
     alice.stop().await;

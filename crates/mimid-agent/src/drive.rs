@@ -306,7 +306,7 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
             let state = store.state();
             Ok(json!(
                 state
-                    .rooms
+                    .rooms()
                     .iter()
                     .map(|(key, room)| json!({
                         "key": key,
@@ -326,7 +326,7 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
             let key = find_room(endpoint, &room)?;
             let state = store.state();
             let mut messages: Vec<&mimid_agent_store::record::Message> = state
-                .messages
+                .messages()
                 .values()
                 .filter(|message| message.room == key)
                 .collect();
@@ -513,7 +513,7 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
             let (blob_id, name) = {
                 let state = store.state();
                 let message = state
-                    .messages
+                    .messages()
                     .get(&message_key)
                     .ok_or_else(|| format!("no message {seq} any more"))?;
                 let attachment = message
@@ -589,7 +589,7 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
             let key = {
                 let state = store.state();
                 let record = state
-                    .messages
+                    .messages()
                     .get(&message)
                     .ok_or_else(|| format!("no message {seq} any more"))?;
                 record
@@ -731,11 +731,11 @@ fn verb_name(verb: ConsentVerb) -> &'static str {
 /// A room's key, from a URI, a key or a name.
 fn find_room(endpoint: &Endpoint, named: &str) -> Result<String, String> {
     let state = endpoint.store.state();
-    if state.rooms.contains_key(named) {
+    if state.rooms().contains_key(named) {
         return Ok(named.to_owned());
     }
     let found = state
-        .rooms
+        .rooms()
         .iter()
         .find(|(_, room)| room.uri == named || room.name.as_deref() == Some(named));
     match found {
@@ -774,7 +774,7 @@ fn find_message(endpoint: &Endpoint, room: &str, seq: u64) -> Result<String, Str
     let key = find_room(endpoint, room)?;
     let state = endpoint.store.state();
     state
-        .messages
+        .messages()
         .iter()
         .find(|(_, message)| message.room == key && message.seq == seq)
         .map(|(message_key, _)| message_key.clone())

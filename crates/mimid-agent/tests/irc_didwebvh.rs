@@ -164,7 +164,7 @@ async fn a_dids_lines_are_what_irc_shows_of_a_verified_user() {
     common::until_store("alice to know bob's DID", &alice.store, |store| {
         store
             .state()
-            .people
+            .people()
             .values()
             .any(|person| person.user == BOB && person.did.is_some())
     })
@@ -172,7 +172,7 @@ async fn a_dids_lines_are_what_irc_shows_of_a_verified_user() {
     let bob_did = alice
         .store
         .state()
-        .people
+        .people()
         .values()
         .find(|person| person.user == BOB)
         .and_then(|person| person.did.clone())
@@ -181,7 +181,7 @@ async fn a_dids_lines_are_what_irc_shows_of_a_verified_user() {
     let bob_did_keys = alice
         .store
         .state()
-        .people
+        .people()
         .values()
         .find(|person| person.user == BOB)
         .map(|person| person.did_keys.clone())

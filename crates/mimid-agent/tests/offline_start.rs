@@ -61,7 +61,7 @@ fn alice_config(server: &Server, dir: &std::path::Path) -> Config {
 fn records(store: &Store, text: &str) -> Vec<mimid_agent_store::record::Message> {
     store
         .state()
-        .messages
+        .messages()
         .values()
         .filter(|m| m.body == text)
         .cloned()
@@ -182,7 +182,7 @@ async fn the_daemon_starts_with_the_provider_down_and_serves_local_history() {
     // The user is told the provider cannot be reached.
     until_store("the unreachable notice", &alice.store, |s| {
         s.state()
-            .messages
+            .messages()
             .values()
             .any(|m| m.sender == Sender::Agent && m.body.contains(UNREACHABLE))
     })

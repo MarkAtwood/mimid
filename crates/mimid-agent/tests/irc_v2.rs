@@ -199,7 +199,7 @@ fn direct_rooms(daemon: &Running) -> Vec<mimid_agent_store::record::Room> {
     daemon
         .store
         .state()
-        .rooms
+        .rooms()
         .values()
         .filter(|r| r.direct)
         .cloned()
@@ -452,7 +452,7 @@ fn room_of_body(daemon: &Running, body: &str) -> Option<String> {
     daemon
         .store
         .state()
-        .messages
+        .messages()
         .values()
         .find(|m| m.body == body)
         .map(|m| m.room.clone())
@@ -460,7 +460,7 @@ fn room_of_body(daemon: &Running, body: &str) -> Option<String> {
 
 /// The URI of `daemon`'s room `key`.
 fn room_uri(daemon: &Running, key: &str) -> String {
-    daemon.store.state().rooms[key].uri.clone()
+    daemon.store.state().rooms()[key].uri.clone()
 }
 
 /// Bead mimid-7n7n.22, regression. Oracles: decision mimid-1wgh.89
@@ -1036,7 +1036,7 @@ async fn chathistory_makes_a_dcc_at_a_length_split_inert() {
         .unwrap();
     common::until_store("the probe at bob", &bob.store, |s| {
         s.state()
-            .messages
+            .messages()
             .values()
             .any(|m| m.body == probe.as_str())
     })
@@ -1068,7 +1068,10 @@ async fn chathistory_makes_a_dcc_at_a_length_split_inert() {
             .await
             .unwrap();
         common::until_store("the padded offer at bob", &bob.store, |s| {
-            s.state().messages.values().any(|m| m.body == body.as_str())
+            s.state()
+                .messages()
+                .values()
+                .any(|m| m.body == body.as_str())
         })
         .await;
         b.send("CHATHISTORY LATEST #h * 1").await;
@@ -1137,7 +1140,7 @@ async fn goguma_catches_up_after_a_reconnect() {
         |store| {
             store
                 .state()
-                .messages
+                .messages()
                 .values()
                 .filter(|m| m.body.starts_with("while away"))
                 .count()

@@ -226,7 +226,7 @@ fn person(store: &Store, user: &str) -> String {
 fn holds_from_bob(store: &Store, body: &str) -> bool {
     store
         .state()
-        .messages
+        .messages()
         .values()
         .any(|m| m.sender == Sender::User(BOB.to_owned()) && m.body == body)
 }
@@ -495,7 +495,7 @@ fn contact_register(store: &Store, user: &str) -> Option<(bool, Option<String>)>
 fn shown_name(store: &Store, user: &str) -> Option<Option<String>> {
     let state = store.state();
     let key = state.person_of_user(user)?;
-    Some(state.people.get(key)?.display_name.clone())
+    Some(state.people().get(key)?.display_name.clone())
 }
 
 /// Syncs A until `settled` holds and nothing of A's is queued, checking

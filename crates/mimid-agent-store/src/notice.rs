@@ -623,10 +623,10 @@ pub fn too_long_notice(name: &str, octets: u64, edit: bool) -> String {
 /// a system Chat deleted since included.
 fn notice_stored(state: &State, reference: &MessageRef) -> bool {
     let in_room = |room: &str| state.message_of_ref(room, reference).is_some();
-    state.rooms.keys().any(|room| in_room(room))
+    state.rooms().keys().any(|room| in_room(room))
         || state.system_chat.as_ref().is_some_and(|c| in_room(&c.key))
         || state
-            .tombstones
+            .tombstones()
             .iter()
             .any(|t| matches!(t, Tombstone::Message { reference: Octets(r), .. } if r == reference))
 }
@@ -714,7 +714,7 @@ impl Store {
         } else {
             let person = self.person_for(&mut state, user, changes);
             state
-                .people
+                .people()
                 .get(&person)
                 .and_then(|p| p.display_name.clone())
                 .filter(|name| !name.trim().is_empty())
@@ -776,7 +776,7 @@ impl Store {
         }
         let name = state
             .person_of_user(sender)
-            .and_then(|person| state.people.get(person))
+            .and_then(|person| state.people().get(person))
             .and_then(|p| p.display_name.clone())
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| sender.to_owned());

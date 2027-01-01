@@ -228,7 +228,7 @@ impl Shared {
 fn stored(store: &Store, text: &str) -> usize {
     store
         .state()
-        .messages
+        .messages()
         .values()
         .filter(|m| m.body == text)
         .count()

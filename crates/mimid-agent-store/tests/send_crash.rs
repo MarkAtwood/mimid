@@ -176,7 +176,7 @@ async fn open_a2(server: &Server, dir: &Path) -> Store {
 fn stored(store: &Store, text: &str) -> usize {
     store
         .state()
-        .messages
+        .messages()
         .values()
         .filter(|m| m.body == text)
         .count()
@@ -354,7 +354,7 @@ async fn a_crash_around_sending_loses_and_repeats_nothing() {
     alice.sync().await.unwrap();
     let mut texts: Vec<String> = alice
         .state()
-        .messages
+        .messages()
         .values()
         .map(|m| m.body.clone())
         .collect();
@@ -382,7 +382,7 @@ async fn standing(store: &Store, room: &str) -> (Option<RoomStatus>, Option<reco
     let state = store.state();
     let record = state
         .room_of_uri(room)
-        .and_then(|key| state.rooms.get(key))
+        .and_then(|key| state.rooms().get(key))
         .map(|r| r.status);
     (agent, record)
 }

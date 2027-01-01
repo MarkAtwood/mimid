@@ -724,7 +724,7 @@ impl Names {
     /// malformed, is given again.
     pub fn load(&mut self, state: &mut State) {
         let seconds: BTreeSet<Key> = state
-            .rooms
+            .rooms()
             .keys()
             .filter(|key| second_direct(state, key).is_some())
             .cloned()
@@ -734,7 +734,7 @@ impl Names {
         // given changes nobody's nick, the user's included (decision
         // mimid-1wgh.285).
         let own_kept = state
-            .people
+            .people()
             .values()
             .find(|person| person.user == self.own.uri)
             .and_then(|person| self.kept.nick(person))
@@ -749,7 +749,9 @@ impl Names {
             let uri = self.own.uri.clone();
             self.take_nick(&uri, nick);
         }
-        for person in state.people.values_mut() {
+        // Reads only: NameStore::nick takes &Person (bead
+        // mimid-hehk.260.1.2).
+        for person in state.people().values() {
             if let Some(nick) = self.kept.nick(person)
                 && is_nick(&nick)
                 && !self.users.contains_key(&fold(&nick))
@@ -758,7 +760,8 @@ impl Names {
                 self.take_nick(&person.user, nick);
             }
         }
-        for room in state.rooms.values_mut() {
+        // Reads only: NameStore::channel takes &Room.
+        for room in state.rooms().values() {
             if room.status != RoomStatus::Active || (room.direct && !seconds.contains(&room.key)) {
                 continue;
             }
@@ -770,10 +773,8 @@ impl Names {
                 self.channels.insert(room.key.clone(), channel);
             }
         }
-        for person in state.people.values_mut() {
-            self.note_person(person);
-        }
-        let keys: Vec<Key> = state.rooms.keys().cloned().collect();
+        state.each_person_mut(|person| self.note_person(person));
+        let keys: Vec<Key> = state.rooms().keys().cloned().collect();
         for key in keys {
             self.note_room(state, &key);
         }
@@ -926,7 +927,7 @@ impl Names {
     /// catalogue name held for it again ([`Names::note_catalogue`]).
     pub fn note_room(&mut self, state: &mut State, key: &str) {
         let second = second_direct(state, key);
-        let Some(room) = state.rooms.get_mut(key) else {
+        let Some(room) = state.room_mut(key) else {
             return;
         };
         self.note_room_as(room, second.as_deref());
@@ -1028,7 +1029,7 @@ impl Names {
             return;
         };
         self.drop_unshared_hold(&folded);
-        if let Some(room) = state.rooms.get_mut(&key) {
+        if let Some(room) = state.room_mut(&key) {
             self.keep_room(room, None);
         }
     }
@@ -1150,8 +1151,12 @@ impl Names {
         rooms: &BTreeSet<Key>,
         catalogue: &BTreeSet<String>,
     ) {
-        let people: BTreeSet<Key> = people.iter().chain(state.people.keys()).cloned().collect();
-        let rooms: BTreeSet<Key> = rooms.iter().chain(state.rooms.keys()).cloned().collect();
+        let people: BTreeSet<Key> = people
+            .iter()
+            .chain(state.people().keys())
+            .cloned()
+            .collect();
+        let rooms: BTreeSet<Key> = rooms.iter().chain(state.rooms().keys()).cloned().collect();
         let catalogue: BTreeSet<String> = catalogue
             .iter()
             .filter_map(|uri| room_uri(uri))
@@ -1514,7 +1519,7 @@ impl Names {
 pub fn left_room_named(state: &State, channel: &str) -> Option<String> {
     let wanted = fold(channel);
     state
-        .rooms
+        .rooms()
         .values()
         .filter(|room| room.status != RoomStatus::Active && !room.direct && !is_call_room(room))
         .find(|room| {
@@ -1532,7 +1537,7 @@ pub fn left_room_named(state: &State, channel: &str) -> Option<String> {
 /// channel ([`Names::note_room`]; bead mimid-7n7n.22).
 #[must_use]
 pub fn second_direct(state: &State, key: &str) -> Option<String> {
-    let room = state.rooms.get(key)?;
+    let room = state.rooms().get(key)?;
     if room.status != RoomStatus::Active || is_call_room(room) {
         return None;
     }
@@ -1721,7 +1726,7 @@ mod tests {
             direct("01B", "mimi://b.example/r/second", BOB),
             room("01C", "mimi://a.example/r/group", Some("bob-b-2ugo")),
         ] {
-            state.rooms.insert(room.key.clone(), room);
+            state.insert_room(room);
         }
         let mut names = Names::new(ME);
         names.load(&mut state);
@@ -1729,9 +1734,9 @@ mod tests {
         assert_eq!(names.channel("01B"), Some("#bob-b-2ugo"));
         assert_eq!(second_direct(&state, "01A"), None);
         assert_eq!(second_direct(&state, "01B").as_deref(), Some(BOB));
-        assert_eq!(state.rooms["01A"].ext.get(EXT_KEY), None);
+        assert_eq!(state.rooms()["01A"].ext.get(EXT_KEY), None);
         assert_eq!(
-            kept(&state.rooms["01B"].ext, "channel").as_deref(),
+            kept(&state.rooms()["01B"].ext, "channel").as_deref(),
             Some("#bob-b-2ugo")
         );
         // The group named "bob-b-2ugo" came later in key order and took
@@ -1944,10 +1949,10 @@ mod tests {
         // is given another and the one he had goes into his history,
         // with no start because his record was written before it was
         // kept (bead mimid-1wgh.140.8).
-        let dave = &state.people["P2"].ext["irc"];
+        let dave = &state.people()["P2"].ext["irc"];
         assert_eq!(dave["nick"], "dave-c-m6lw");
         assert!(dave["since"].is_u64(), "{dave}");
-        let had = names.had(&state.people["P2"]);
+        let had = names.had(&state.people()["P2"]);
         assert_eq!(had.len(), 1, "{had:#?}");
         assert_eq!(had[0].nick, "alice-a-cr3p");
         assert_eq!(had[0].from, None, "his record had no start");
@@ -1964,8 +1969,8 @@ mod tests {
             names.held("#gone"),
             Some(Held::Left("mimi://a.example/r/r6".to_owned()))
         );
-        assert_eq!(state.rooms["R6"].ext["irc"], json!({"channel": "#gone"}));
-        assert_eq!(state.rooms["R3"].ext["irc"], json!({"channel": r3}));
+        assert_eq!(state.rooms()["R6"].ext["irc"], json!({"channel": "#gone"}));
+        assert_eq!(state.rooms()["R3"].ext["irc"], json!({"channel": r3}));
         assert_eq!(names.room_of("#LoBbY"), Some(&"R2".to_owned()));
         names.forget_room("R2");
         assert_eq!(names.room_of("#lobby"), None);
@@ -1992,7 +1997,7 @@ mod tests {
         reloaded.insert_room(room("R2", "mimi://a.example/r/kept", Some("Kept")));
         names.load(&mut reloaded);
         let people = BTreeSet::new();
-        let rooms: BTreeSet<Key> = reloaded.rooms.keys().cloned().collect();
+        let rooms: BTreeSet<Key> = reloaded.rooms().keys().cloned().collect();
         names.prune(&reloaded, &people, &rooms, &BTreeSet::new());
 
         assert_eq!(names.channel("R1"), None);
@@ -2544,8 +2549,8 @@ mod tests {
             state.insert_person(person);
         }
         let kept_before = (
-            state.people["P0"].ext.clone(),
-            state.people["P1"].ext.clone(),
+            state.people()["P0"].ext.clone(),
+            state.people()["P1"].ext.clone(),
         );
         let mut names = Names::new(ME);
         names.load(&mut state);
@@ -2562,13 +2567,13 @@ mod tests {
         assert_eq!(names.nick("mimi://b.example/u/carol"), "carol-b-cms5");
         assert_eq!(
             (
-                state.people["P0"].ext.clone(),
-                state.people["P1"].ext.clone()
+                state.people()["P0"].ext.clone(),
+                state.people()["P1"].ext.clone()
             ),
             kept_before,
             "the kept nicks' records are untouched"
         );
-        assert_eq!(state.people["P2"].ext["irc"]["nick"], "carol-b-cms5");
+        assert_eq!(state.people()["P2"].ext["irc"]["nick"], "carol-b-cms5");
 
         let after_first = state.clone();
         let mut again = Names::new(ME);
@@ -2651,7 +2656,7 @@ mod tests {
         assert_eq!(names.catalogue_channel(CLUB), None);
 
         // Left: the catalogue holds the same name again.
-        state.rooms.get_mut("R1").unwrap().status = RoomStatus::Left;
+        state.room_mut("R1").unwrap().status = RoomStatus::Left;
         names.note_room(&mut state, "R1");
         assert_eq!(names.channel("R1"), None);
         assert_eq!(
@@ -2703,14 +2708,14 @@ mod tests {
         assert_eq!(names.channel("R1"), Some("#lobby"));
 
         // Left (a kick, a removal or PART alike): no longer shown, held.
-        state.rooms.get_mut("R1").unwrap().status = RoomStatus::Left;
+        state.room_mut("R1").unwrap().status = RoomStatus::Left;
         names.note_room(&mut state, "R1");
         assert_eq!(names.channel("R1"), None);
         assert_eq!(names.room_of("#lobby"), None);
         assert_eq!(names.held("#LOBBY"), Some(Held::Left(lobby.to_owned())));
         assert_eq!(names.held_room("#lobby"), Some(lobby));
         assert_eq!(
-            state.rooms["R1"].ext[EXT_KEY],
+            state.rooms()["R1"].ext[EXT_KEY],
             json!({"channel": "#lobby"}),
             "kept for a restart"
         );
@@ -2749,18 +2754,18 @@ mod tests {
         assert_eq!(names.held("#lobby"), Some(Held::Left(lobby.to_owned())));
 
         // Back in: the room takes the name again.
-        state.rooms.get_mut("R1").unwrap().status = RoomStatus::Active;
+        state.room_mut("R1").unwrap().status = RoomStatus::Active;
         names.note_room(&mut state, "R1");
         assert_eq!(names.channel("R1"), Some("#lobby"));
         assert_eq!(names.held("#lobby"), None);
 
         // Left again, then refused: the name is free and nothing is kept,
         // so a new room takes it and a restart holds nothing.
-        state.rooms.get_mut("R1").unwrap().status = RoomStatus::Left;
+        state.room_mut("R1").unwrap().status = RoomStatus::Left;
         names.note_room(&mut state, "R1");
         names.release_left(&mut state, lobby);
         assert_eq!(names.held("#lobby"), None);
-        assert!(!state.rooms["R1"].ext.contains_key(EXT_KEY));
+        assert!(!state.rooms()["R1"].ext.contains_key(EXT_KEY));
         names.note_room(&mut state, "R1");
         assert_eq!(names.held("#lobby"), None, "noted again, still free");
         assert_eq!(
@@ -2777,7 +2782,7 @@ mod tests {
         let mut state = State::new(ME);
         state.insert_room(room("R1", lobby, Some("lobby")));
         names.note_room(&mut state, "R1");
-        state.rooms.get_mut("R1").unwrap().status = RoomStatus::Left;
+        state.room_mut("R1").unwrap().status = RoomStatus::Left;
         names.note_room(&mut state, "R1");
         names.room_forgotten("R1");
         assert_eq!(names.held("#lobby"), None);

@@ -137,7 +137,7 @@ async fn a_first_private_query_hop_by_hop() {
         let id = daemon
             .store
             .state()
-            .messages
+            .messages()
             .values()
             .find(|m| m.sender_msg_id == tag)
             .unwrap_or_else(|| panic!("no record at {} has msgid {tag}", daemon.store.user()))
@@ -200,7 +200,7 @@ async fn a_first_private_query_hop_by_hop() {
     let room_key = sent.field("room_id").expect("the send names its room");
     assert_eq!(
         opened.field("room_id"),
-        Some(alice.store.state().rooms[room_key].uri.as_str())
+        Some(alice.store.state().rooms()[room_key].uri.as_str())
     );
     let content = child(&timeline, &sent, "agent_send_content");
     let encrypted = child(&timeline, &content, "mls_encrypt_and_stage");

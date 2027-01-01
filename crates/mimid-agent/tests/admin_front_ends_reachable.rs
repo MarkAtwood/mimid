@@ -166,7 +166,7 @@ async fn every_non_secret_admin_command_is_reachable_on_both_front_ends() {
         !daemon
             .alice
             .state()
-            .messages
+            .messages()
             .values()
             .any(|message| message.body.contains("private_key_hex")),
         "no secret was made"

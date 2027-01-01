@@ -113,14 +113,14 @@ impl Store {
                 self.person_for(&mut state, user, changes);
             }
             let lifted: Vec<String> = state
-                .bans
+                .bans()
                 .values()
                 .filter(|b| b.room == key)
                 .filter(|b| !banned.contains(&b.user))
                 .map(|b| b.key.clone())
                 .collect();
             for ban in lifted {
-                state.bans.remove(&ban);
+                state.remove_ban(&ban);
                 changes.push(Change::BanLifted(ban));
             }
             // An unban the agent queued: taken if the user is no longer
@@ -138,20 +138,20 @@ impl Store {
             });
             for ban in kept {
                 if state
-                    .bans
+                    .bans()
                     .values()
                     .any(|b| b.room == key && b.user == ban.user)
                 {
                     continue;
                 }
                 changes.push(Change::BanAdded(ban.key.clone()));
-                state.bans.insert(ban.key.clone(), ban);
+                state.insert_ban(ban);
             }
             let new: Vec<&String> = banned
                 .iter()
                 .filter(|user| {
                     !state
-                        .bans
+                        .bans()
                         .values()
                         .any(|b| b.room == key && b.user == **user)
                 })
@@ -168,18 +168,15 @@ impl Store {
             };
             for user in new {
                 let ban = self.mint();
-                state.bans.insert(
-                    ban.clone(),
-                    Ban {
-                        key: ban.clone(),
-                        room: key.clone(),
-                        user: user.clone(),
-                        banned_by: banned_by.clone(),
-                        reason: None,
-                        expires_at: None,
-                        ext: BTreeMap::new(),
-                    },
-                );
+                state.insert_ban(Ban {
+                    key: ban.clone(),
+                    room: key.clone(),
+                    user: user.clone(),
+                    banned_by: banned_by.clone(),
+                    reason: None,
+                    expires_at: None,
+                    ext: BTreeMap::new(),
+                });
                 changes.push(Change::BanAdded(ban));
             }
         }
@@ -194,7 +191,7 @@ impl Store {
         let now = crate::retry::now_secs();
         let expired: Vec<Ban> = self
             .state()
-            .bans
+            .bans()
             .values()
             .filter(|b| b.expires_at.is_some_and(|t| t / 1000 <= now))
             .cloned()
@@ -208,7 +205,7 @@ impl Store {
                 ));
                 continue;
             }
-            self.state().bans.remove(&ban.key);
+            self.state().remove_ban(&ban.key);
             self.record([Change::BanLifted(ban.key)]);
         }
     }
@@ -226,7 +223,7 @@ impl Store {
         agent: &mut Agent,
         ban: &Ban,
     ) -> Result<(), mimid_agent_core::AgentError> {
-        let room = self.state().rooms.get(&ban.room).map(|r| r.uri.clone());
+        let room = self.state().rooms().get(&ban.room).map(|r| r.uri.clone());
         if let Some(room) = room
             && banned_users(agent, &room).is_some_and(|banned| banned.contains(&ban.user))
         {

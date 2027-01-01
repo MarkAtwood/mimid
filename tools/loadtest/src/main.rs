@@ -848,7 +848,7 @@ async fn make_rooms(
                 store,
                 |store| {
                     let state = store.state();
-                    state.rooms.values().any(|candidate| {
+                    state.rooms().values().any(|candidate| {
                         candidate.uri == room.uri
                             && candidate.status == RoomStatus::Active
                             && wanted.iter().all(|uri| {
@@ -1040,7 +1040,7 @@ fn spawn_observers(
                 // from the newest key.
                 {
                     let state = store.state();
-                    for (key, message) in state.messages.iter() {
+                    for (key, message) in state.messages().iter() {
                         if let Some(index) = board.index_of(&message.body)
                             && !mine(index)
                         {
@@ -1074,7 +1074,7 @@ fn spawn_observers(
                         let state = store.state();
                         match &last {
                             Some(last) => state
-                                .messages
+                                .messages()
                                 .range((
                                     std::ops::Bound::Excluded(last.clone()),
                                     std::ops::Bound::Unbounded,
@@ -1082,7 +1082,7 @@ fn spawn_observers(
                                 .map(|(key, message)| (key.clone(), message.body.clone()))
                                 .collect(),
                             None => state
-                                .messages
+                                .messages()
                                 .iter()
                                 .map(|(key, message)| (key.clone(), message.body.clone()))
                                 .collect(),
@@ -1877,7 +1877,7 @@ async fn commit_storm(
             store,
             |store| {
                 let state = store.state();
-                state.rooms.values().any(|candidate| {
+                state.rooms().values().any(|candidate| {
                     candidate.uri == room.uri
                         && candidate.status == RoomStatus::Active
                         && wanted.iter().all(|uri| {
@@ -1979,7 +1979,7 @@ async fn cold_start(
             &format!("{} in the cold-start room", uris[index]),
             store,
             |store| {
-                store.state().rooms.values().any(|candidate| {
+                store.state().rooms().values().any(|candidate| {
                     candidate.uri == room.uri && candidate.status == RoomStatus::Active
                 })
             },
@@ -2138,7 +2138,7 @@ async fn catch_up(
         "the target in the backlog room",
         &running.stores[target],
         |store| {
-            store.state().rooms.values().any(|candidate| {
+            store.state().rooms().values().any(|candidate| {
                 candidate.uri == backlog_room.uri && candidate.status == RoomStatus::Active
             })
         },

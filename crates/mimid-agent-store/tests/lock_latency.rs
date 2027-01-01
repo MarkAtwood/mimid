@@ -614,14 +614,14 @@ impl Bench {
         );
         let mut state = self.bob.state();
         let message = state
-            .messages
+            .messages()
             .iter()
             .find(|(_, m)| !m.attachments.is_empty())
             .map(|(k, _)| k.clone())
             .expect("a message with an attachment, from the case before");
         let mut entry = PendingAttachment::new(message, self.room.clone(), 1, &part);
         entry.next_try = 0;
-        state.pending_attachments.push(entry);
+        state.push_pending_attachment(entry);
     }
 }
 

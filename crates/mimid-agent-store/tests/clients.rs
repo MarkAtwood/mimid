@@ -216,7 +216,7 @@ async fn join_own_room(second: &mut Agent, room: &str, changes: &common::Changes
 fn clients_of(store: &Store, user: &str) -> Vec<Client> {
     store
         .state()
-        .clients
+        .clients()
         .values()
         .filter(|c| c.user == user)
         .cloned()
@@ -226,7 +226,7 @@ fn clients_of(store: &Store, user: &str) -> Vec<Client> {
 /// `store`'s Client record of `agent`'s key.
 fn client_of(store: &Store, agent: &Agent) -> Option<Client> {
     let key = client_id(agent.signature_public_key()).to_string();
-    store.state().clients.get(&key).cloned()
+    store.state().clients().get(&key).cloned()
 }
 
 /// Where [`new_device_notices`] says a notice of the system Chat is.
@@ -237,7 +237,7 @@ const SYSTEM: &str = "the system Chat";
 fn new_device_notices(store: &Store) -> Vec<(String, NoticeKind, String)> {
     let state = store.state();
     state
-        .messages
+        .messages()
         .values()
         .filter_map(|m| match &m.notice {
             Some(kind @ NoticeKind::NewDevice { .. }) => {
@@ -247,7 +247,7 @@ fn new_device_notices(store: &Store) -> Vec<(String, NoticeKind, String)> {
                 let place = if state.is_system_chat(&m.room) {
                     SYSTEM.to_owned()
                 } else {
-                    state.rooms[&m.room].uri.clone()
+                    state.rooms()[&m.room].uri.clone()
                 };
                 Some((place, kind.clone(), m.body.clone()))
             }
@@ -303,7 +303,7 @@ async fn a_second_basic_device_of_a_contact_is_announced_once_and_the_first_is_n
     };
     assert_eq!(own.user, BOB);
     assert_eq!(own.binding, SenderBinding::Basic);
-    assert_eq!(bob.state().clients.len(), 2);
+    assert_eq!(bob.state().clients().len(), 2);
     assert!(new_device_notices(&bob).is_empty(), "first devices");
 
     // alice's second device joins by external Commit.
@@ -354,7 +354,7 @@ async fn a_second_basic_device_of_a_contact_is_announced_once_and_the_first_is_n
         InvitePolicy::Any,
     );
     bob.open_database().await.unwrap();
-    assert_eq!(bob.state().clients.len(), 3, "the records were saved");
+    assert_eq!(bob.state().clients().len(), 3, "the records were saved");
     let read = bob.leaves_read();
     bob.sync().await.unwrap();
     assert!(bob.leaves_read() > read, "the first sync read the leaves");
@@ -362,7 +362,7 @@ async fn a_second_basic_device_of_a_contact_is_announced_once_and_the_first_is_n
 
     // The second device's record lost, as by a crash between the notice
     // and a save that never came: made again, the notice is not.
-    bob.state().clients.remove(&added.key);
+    bob.state().remove_client(&added.key);
     bob.save().await.unwrap();
     drop(bob);
     let bob = Store::new(

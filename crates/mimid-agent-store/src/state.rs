@@ -27,12 +27,12 @@ pub struct State {
     /// `"jmap"`).
     pub ext: Ext,
     /// Rooms by key.
-    pub rooms: BTreeMap<Key, Room>,
+    rooms: BTreeMap<Key, Room>,
     /// The system Chat, if there is one now (bead mimid-7n7n.28, step
     /// 2): the home of the account-level notices, never a room.
     pub system_chat: Option<SystemChat>,
     /// People by key.
-    pub people: BTreeMap<Key, Person>,
+    people: BTreeMap<Key, Person>,
     /// The users the user blocked and then forgot, as user URIs in
     /// RFC 3986 normal form: a block outlives forgetting the contact,
     /// and stays until an explicit unblock (decision mimid-1wgh.251).
@@ -49,7 +49,7 @@ pub struct State {
     pub forgotten_blocks: BTreeSet<String>,
     /// Devices by key, the user's own among them
     /// (docs/design/identity-trust.md §5.1).
-    pub clients: BTreeMap<Key, Client>,
+    clients: BTreeMap<Key, Client>,
     /// Messages by key.
     ///
     /// Stored through [`State::insert_message`] and taken out through
@@ -57,13 +57,13 @@ pub struct State {
     /// `accepted_at` changes through [`State::set_accepted_at`], for the
     /// same reason. A caller that writes this map itself leaves the
     /// indexes to [`State::reindex`].
-    pub messages: BTreeMap<Key, Message>,
+    messages: BTreeMap<Key, Message>,
     /// Bans by key.
-    pub bans: BTreeMap<Key, Ban>,
+    bans: BTreeMap<Key, Ban>,
     /// Read positions by key.
-    pub read_positions: BTreeMap<Key, ReadPosition>,
+    read_positions: BTreeMap<Key, ReadPosition>,
     /// Received attachments waiting for another fetch ([`crate::retry`]).
-    pub pending_attachments: Vec<PendingAttachment>,
+    pending_attachments: Vec<PendingAttachment>,
     /// Read receipts waiting for [`crate::Store::sync`] to send them, oldest
     /// first ([`crate::receipts`]; decision mimid-1wgh.11.11.4). Kept in
     /// the `pendingReceipts` meta row, bounded by
@@ -75,7 +75,7 @@ pub struct State {
     /// agent's delivery was last acknowledged ([`State::delete_message`]),
     /// and the rooms whose events the agent may still deliver
     /// ([`State::remove_room`]).
-    pub tombstones: BTreeSet<Tombstone>,
+    tombstones: BTreeSet<Tombstone>,
     /// The generation of the newest message tombstone: each
     /// [`State::delete_message`] takes the next. A sync round reads it
     /// when it reads the agent's delivery and, once that is
@@ -173,7 +173,316 @@ struct Indexes {
     message_at: BTreeMap<(Key, u64, u64), Key>,
 }
 
+/// Every record table, as [`crate::db`] read them from the database
+/// ([`State::load_records`]).
+pub(crate) struct Records {
+    pub rooms: BTreeMap<Key, Room>,
+    pub people: BTreeMap<Key, Person>,
+    pub clients: BTreeMap<Key, Client>,
+    pub messages: BTreeMap<Key, Message>,
+    pub bans: BTreeMap<Key, Ban>,
+    pub read_positions: BTreeMap<Key, ReadPosition>,
+    pub pending_attachments: Vec<PendingAttachment>,
+    pub tombstones: BTreeSet<Tombstone>,
+}
+
 impl State {
+    // ---- the keyed record tables ----
+    //
+    // The eight tables a save writes row by row are private, and every
+    // write to one goes through a method here (bead
+    // mimid-hehk.260.1.1). Two reasons, in order of how much they
+    // matter:
+    //
+    // 1. A dirty-key set (bead mimid-hehk.260.1.3) is only safe if
+    //    there is one place per table where a write can be marked. A
+    //    write that forgets to mark is silently never saved, and the
+    //    record is gone at the next restart with no error anywhere --
+    //    unlike the message index of bead mimid-hehk.208, which could
+    //    be rebuilt and compared after the fact.
+    // 2. The indexes already needed this. `insert_message`,
+    //    `delete_message` and `set_accepted_at` exist because a
+    //    direct writer had to remember to call `reindex`.
+    //
+    // The `_mut` methods mark when they hand out the reference, not
+    // when the caller finishes with it, so a caller that takes one and
+    // changes nothing costs one rewritten row. That is the safe
+    // direction: over-marking costs a row, under-marking loses one.
+
+    /// Replaces every record table with what [`crate::db`] read from
+    /// the database.
+    ///
+    /// Separate from the writing methods because a load is not a
+    /// change: these records are what the file already holds, so
+    /// nothing here is marked for the next save.
+    pub(crate) fn load_records(&mut self, records: Records) {
+        let Records {
+            rooms,
+            people,
+            clients,
+            messages,
+            bans,
+            read_positions,
+            pending_attachments,
+            tombstones,
+        } = records;
+        self.rooms = rooms;
+        self.people = people;
+        self.clients = clients;
+        self.messages = messages;
+        self.bans = bans;
+        self.read_positions = read_positions;
+        self.pending_attachments = pending_attachments;
+        self.tombstones = tombstones;
+    }
+
+    /// Every room, by key.
+    #[must_use]
+    pub fn rooms(&self) -> &BTreeMap<Key, Room> {
+        &self.rooms
+    }
+
+    /// Room `key`, to change; `None` if there is no such room.
+    ///
+    /// Marks the room as changed, whether or not the caller changes it.
+    pub fn room_mut(&mut self, key: &str) -> Option<&mut Room> {
+        self.rooms.get_mut(key)
+    }
+
+    /// Runs `f` over every room, to change each.
+    ///
+    /// Marks every room as changed. For one, prefer
+    /// [`State::room_mut`], which marks only that one.
+    pub fn each_room_mut(&mut self, f: impl FnMut(&mut Room)) {
+        self.rooms.values_mut().for_each(f);
+    }
+
+    /// Every person, by key.
+    #[must_use]
+    pub fn people(&self) -> &BTreeMap<Key, Person> {
+        &self.people
+    }
+
+    /// Person `key`, to change; `None` if there is no such person.
+    ///
+    /// Marks the person as changed, whether or not the caller changes
+    /// them.
+    pub fn person_mut(&mut self, key: &str) -> Option<&mut Person> {
+        self.people.get_mut(key)
+    }
+
+    /// Runs `f` over every person, to change each.
+    ///
+    /// Marks every person as changed. For one, prefer
+    /// [`State::person_mut`], which marks only that one.
+    pub fn each_person_mut(&mut self, f: impl FnMut(&mut Person)) {
+        self.people.values_mut().for_each(f);
+    }
+
+    /// Every client, by key.
+    #[must_use]
+    pub fn clients(&self) -> &BTreeMap<Key, Client> {
+        &self.clients
+    }
+
+    /// Client `key`, to change; `None` if there is no such client.
+    ///
+    /// Marks the client as changed, whether or not the caller changes
+    /// it.
+    pub fn client_mut(&mut self, key: &str) -> Option<&mut Client> {
+        self.clients.get_mut(key)
+    }
+
+    /// Runs `f` over every client, to change each.
+    ///
+    /// Marks every client as changed. For one, prefer
+    /// [`State::client_mut`], which marks only that one.
+    pub fn each_client_mut(&mut self, mut f: impl FnMut(&Key, &mut Client)) {
+        for (key, client) in &mut self.clients {
+            f(key, client);
+        }
+    }
+
+    /// Keeps `client` under its own key.
+    pub fn insert_client(&mut self, client: Client) {
+        self.clients.insert(client.key.clone(), client);
+    }
+
+    /// Takes client `key` out, and returns it.
+    pub fn remove_client(&mut self, key: &str) -> Option<Client> {
+        self.clients.remove(key)
+    }
+
+    /// Every message, by key.
+    #[must_use]
+    pub fn messages(&self) -> &BTreeMap<Key, Message> {
+        &self.messages
+    }
+
+    /// Message `key`, to change; `None` if there is no such message.
+    ///
+    /// Marks the message as changed, whether or not the caller changes
+    /// it. A change that moves the message in hub order goes through
+    /// [`State::set_accepted_at`], which keeps the indexes; this method
+    /// does not.
+    pub fn message_mut(&mut self, key: &str) -> Option<&mut Message> {
+        self.messages.get_mut(key)
+    }
+
+    /// Every ban, by key.
+    #[must_use]
+    pub fn bans(&self) -> &BTreeMap<Key, Ban> {
+        &self.bans
+    }
+
+    /// Ban `key`, to change; `None` if there is no such ban.
+    ///
+    /// Marks the ban as changed, whether or not the caller changes it.
+    pub fn ban_mut(&mut self, key: &str) -> Option<&mut Ban> {
+        self.bans.get_mut(key)
+    }
+
+    /// Keeps `ban` under its own key.
+    pub fn insert_ban(&mut self, ban: Ban) {
+        self.bans.insert(ban.key.clone(), ban);
+    }
+
+    /// Takes ban `key` out, and returns it.
+    pub fn remove_ban(&mut self, key: &str) -> Option<Ban> {
+        self.bans.remove(key)
+    }
+
+    /// Every read position, by key.
+    #[must_use]
+    pub fn read_positions(&self) -> &BTreeMap<Key, ReadPosition> {
+        &self.read_positions
+    }
+
+    /// Read position `key`, to change; `None` if there is none.
+    ///
+    /// Marks it as changed, whether or not the caller changes it.
+    pub fn read_position_mut(&mut self, key: &str) -> Option<&mut ReadPosition> {
+        self.read_positions.get_mut(key)
+    }
+
+    /// Read position `key`, made for `room` with nothing read if there
+    /// is none.
+    ///
+    /// Marks it as changed, whether or not the caller changes it.
+    pub fn read_position_or_new(&mut self, key: Key, room: Key) -> &mut ReadPosition {
+        self.read_positions
+            .entry(key.clone())
+            .or_insert_with(|| ReadPosition {
+                key,
+                room,
+                message: None,
+                at: None,
+                ext: std::collections::BTreeMap::new(),
+            })
+    }
+
+    /// Keeps `position` under its own key.
+    pub fn insert_read_position(&mut self, position: ReadPosition) {
+        self.read_positions.insert(position.key.clone(), position);
+    }
+
+    /// Takes read position `key` out, and returns it.
+    pub fn remove_read_position(&mut self, key: &str) -> Option<ReadPosition> {
+        self.read_positions.remove(key)
+    }
+
+    /// Keeps the read positions `f` answers true for.
+    ///
+    /// Marks every read position as changed.
+    pub fn retain_read_positions(&mut self, f: impl FnMut(&Key, &mut ReadPosition) -> bool) {
+        self.read_positions.retain(f);
+    }
+
+    /// The attachments waiting for another fetch, in order.
+    #[must_use]
+    pub fn pending_attachments(&self) -> &[PendingAttachment] {
+        &self.pending_attachments
+    }
+
+    /// Adds `pending` to the end of the attachment retry queue.
+    pub fn push_pending_attachment(&mut self, pending: PendingAttachment) {
+        self.pending_attachments.push(pending);
+    }
+
+    /// Runs `f` over every attachment waiting for a retry, to change
+    /// each.
+    ///
+    /// Marks the retry queue as changed.
+    pub fn each_pending_attachment_mut(&mut self, f: impl FnMut(&mut PendingAttachment)) {
+        self.pending_attachments.iter_mut().for_each(f);
+    }
+
+    /// Replaces the attachment at `index` in the retry queue.
+    ///
+    /// Marks the retry queue as changed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index` is past the end of the queue.
+    pub fn set_pending_attachment(&mut self, index: usize, pending: PendingAttachment) {
+        self.pending_attachments[index] = pending;
+    }
+
+    /// Takes the attachment at `index` out of the retry queue.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index` is past the end of the queue.
+    pub fn remove_pending_attachment(&mut self, index: usize) -> PendingAttachment {
+        self.pending_attachments.remove(index)
+    }
+
+    /// What was deleted here, as rows of the `tombstones` table.
+    #[must_use]
+    pub fn tombstones(&self) -> &BTreeSet<Tombstone> {
+        &self.tombstones
+    }
+
+    /// Records `tombstone`; false if it was already recorded.
+    pub fn insert_tombstone(&mut self, tombstone: Tombstone) -> bool {
+        self.tombstones.insert(tombstone)
+    }
+
+    // ---- taking a record out, and nothing else ----
+    //
+    // A replica of this state applies a removal another side has
+    // already decided ([`mimid_frontend_client`]'s mirror of the
+    // records). It must not make a tombstone, cascade to other
+    // records or reindex, because the side that decided the removal
+    // has done all of that and is sending the result. The agent's own
+    // removals -- [`State::remove_room`], [`State::remove_person`],
+    // [`State::delete_message`] -- do carry those, and are what the
+    // store itself calls.
+
+    /// Takes room `key` out and nothing else, and returns it.
+    ///
+    /// No tombstone and no reindex: see [`State::remove_room`] for the
+    /// agent's own removal.
+    pub fn take_room(&mut self, key: &str) -> Option<Room> {
+        self.rooms.remove(key)
+    }
+
+    /// Takes person `key` out and nothing else, and returns them.
+    ///
+    /// Leaves their clients and does not reindex: see
+    /// [`State::remove_person`] for the agent's own removal.
+    pub fn take_person(&mut self, key: &str) -> Option<Person> {
+        self.people.remove(key)
+    }
+
+    /// Takes message `key` out and nothing else, and returns it.
+    ///
+    /// No tombstone and no reindex: see [`State::delete_message`] for
+    /// the agent's own removal.
+    pub fn take_message(&mut self, key: &str) -> Option<Message> {
+        self.messages.remove(key)
+    }
+
     /// An empty store for `user`.
     #[must_use]
     pub fn new(user: impl Into<String>) -> Self {

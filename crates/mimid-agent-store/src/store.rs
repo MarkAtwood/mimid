@@ -1367,7 +1367,7 @@ impl Store {
         }
         state
             .person_of_user(user)
-            .and_then(|key| state.people.get(key))
+            .and_then(|key| state.people().get(key))
             .and_then(|person| person.did.clone())
     }
 
@@ -1434,7 +1434,7 @@ impl Store {
         let links = self.links.get()?;
         let name = {
             let state = self.state();
-            let record = state.messages.get(message)?;
+            let record = state.messages().get(message)?;
             if record.deleted.is_some() {
                 return None;
             }
@@ -1458,7 +1458,7 @@ impl Store {
     #[must_use]
     pub fn live_attachment(&self, blob_id: &str) -> Option<crate::record::Attachment> {
         self.state()
-            .messages
+            .messages()
             .values()
             .filter(|m| m.deleted.is_none())
             .find_map(|m| m.attachments.iter().find(|a| a.blob_id == blob_id))
@@ -1520,15 +1520,14 @@ impl Store {
     /// [`Store::sync`] fetches them again; for when the network is back.
     /// Each retry still counts towards [`crate::retry::MAX_ATTEMPTS`].
     pub fn retry_attachments_now(&self) {
-        for entry in &mut self.state().pending_attachments {
-            entry.next_try = 0;
-        }
+        self.state()
+            .each_pending_attachment_mut(|entry| entry.next_try = 0);
     }
 
     /// How many received attachments wait for a retry.
     #[must_use]
     pub fn pending_attachments(&self) -> usize {
-        self.state().pending_attachments.len()
+        self.state().pending_attachments().len()
     }
 
     /// How many of each record the agent holds, for IRC's `STATS a` and
@@ -1576,12 +1575,12 @@ impl RecordCounts {
             rooms_active: 0,
             rooms_leaving: 0,
             rooms_left: 0,
-            messages: state.messages.len(),
-            people: state.people.len(),
+            messages: state.messages().len(),
+            people: state.people().len(),
             invites_pending: state.invites.len(),
             change_feed_at,
         };
-        for room in state.rooms.values() {
+        for room in state.rooms().values() {
             match room.status {
                 RoomStatus::Active => counts.rooms_active += 1,
                 RoomStatus::Leaving => counts.rooms_leaving += 1,
@@ -1675,7 +1674,7 @@ fn referenced_blobs_of(state: &State) -> BTreeSet<String> {
         _ => None,
     });
     state
-        .messages
+        .messages()
         .values()
         .map(|m| m.attachments.iter())
         .chain(queued)

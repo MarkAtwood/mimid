@@ -293,7 +293,7 @@ pub(super) async fn forget_read<C: Caller + Send>(caller: &mut C, name: &str) {
     let store = caller.store();
     let keys: Vec<Key> = store
         .state()
-        .read_positions
+        .read_positions()
         .values()
         .filter(|p| p.room == key)
         .map(|p| p.key.clone())

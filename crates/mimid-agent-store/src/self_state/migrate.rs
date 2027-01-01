@@ -120,7 +120,7 @@ pub fn migration_ops(state: &State, reads: bool, now: u64) -> Vec<Op> {
         .map(|user| normalized_uri(user).into_owned())
         .collect();
     let mut ops = Vec::new();
-    for person in state.people.values() {
+    for person in state.people().values() {
         let user = normalized_uri(&person.user).into_owned();
         if user == me {
             continue;
@@ -148,7 +148,7 @@ pub fn migration_ops(state: &State, reads: bool, now: u64) -> Vec<Op> {
     let mut ops: Vec<Op> = blocks.chain(ops).collect();
     if reads {
         let mut furthest: BTreeMap<String, Read> = BTreeMap::new();
-        for position in state.read_positions.values() {
+        for position in state.read_positions().values() {
             let Some(read) = read_op(state, position, position.at.unwrap_or(now)) else {
                 continue;
             };
@@ -200,7 +200,7 @@ impl Store {
             })
             .collect();
         let names: BTreeMap<String, MigratedName> = state
-            .people
+            .people()
             .values()
             .filter_map(|person| {
                 let user = normalized_uri(&person.user).into_owned();
@@ -280,7 +280,7 @@ impl Store {
             migration.sent.clear();
         }
         let shown = state
-            .people
+            .people()
             .values()
             .find(|p| normalized_uri(&p.user) == user)
             .and_then(|p| p.display_name.as_deref());
@@ -346,7 +346,7 @@ mod tests {
     fn state(people: &[Person]) -> State {
         let mut state = State::new(ME);
         for p in people {
-            state.people.insert(p.key.clone(), p.clone());
+            state.insert_person(p.clone());
         }
         state.reindex();
         state
@@ -409,16 +409,13 @@ mod tests {
     #[test]
     fn reads_only_with_share_reads() {
         let mut s = state(&[]);
-        s.read_positions.insert(
-            "p".into(),
-            ReadPosition {
-                key: "p".into(),
-                room: "R".into(),
-                message: Some("m".into()),
-                at: Some(3),
-                ext: BTreeMap::new(),
-            },
-        );
+        s.insert_read_position(ReadPosition {
+            key: "p".into(),
+            room: "R".into(),
+            message: Some("m".into()),
+            at: Some(3),
+            ext: BTreeMap::new(),
+        });
         assert!(migration_ops(&s, false, 0).is_empty());
         assert!(migration_ops(&s, true, 0).is_empty(), "no room record");
     }

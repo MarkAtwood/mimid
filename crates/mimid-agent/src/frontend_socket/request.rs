@@ -1248,20 +1248,23 @@ async fn names_hidden(ctx: &Ctx, op: &Op) -> bool {
     let state = ctx.store.state();
     let room_hidden = |key: &str| {
         state
-            .rooms
+            .rooms()
             .get(key)
             .is_some_and(|room| hidden.contains(&room.uri))
     };
     rooms.iter().any(|k| room_hidden(k))
-        || messages
-            .iter()
-            .any(|k| state.messages.get(*k).is_some_and(|m| room_hidden(&m.room)))
+        || messages.iter().any(|k| {
+            state
+                .messages()
+                .get(*k)
+                .is_some_and(|m| room_hidden(&m.room))
+        })
         || bans
             .iter()
-            .any(|k| state.bans.get(*k).is_some_and(|b| room_hidden(&b.room)))
+            .any(|k| state.bans().get(*k).is_some_and(|b| room_hidden(&b.room)))
         || positions.iter().any(|k| {
             state
-                .read_positions
+                .read_positions()
                 .get(*k)
                 .is_some_and(|r| room_hidden(&r.room))
         })

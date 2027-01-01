@@ -294,7 +294,7 @@ async fn no_token_reaches_the_log() {
     common::until_store("the message after the reopening", &alice.store, |store| {
         store
             .state()
-            .messages
+            .messages()
             .values()
             .any(|m| m.body == "after the stream reopened")
     })

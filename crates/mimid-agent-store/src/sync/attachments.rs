@@ -502,7 +502,7 @@ impl Store {
         let now = now_secs();
         let due: Vec<PendingAttachment> = self
             .state()
-            .pending_attachments
+            .pending_attachments()
             .iter()
             .filter(|p| p.next_try <= now)
             .take(MAX_RETRIES_PER_SYNC)
@@ -521,7 +521,7 @@ impl Store {
             // Gone from the list meanwhile (the message retracted or
             // deleted, bead mimid-hehk.23): the outcome is dropped, a
             // fetched file after the save (bead mimid-hehk.291).
-            let Some(index) = state.pending_attachments.iter().position(|p| *p == entry) else {
+            let Some(index) = state.pending_attachments().iter().position(|p| *p == entry) else {
                 if let Ok(attachment) = outcome {
                     self.drop_blobs(
                         crate::store::blobs_of(std::slice::from_ref(&attachment)),
@@ -536,7 +536,7 @@ impl Store {
                 Ok(mut attachment) => {
                     // None: the message went without taking its entry,
                     // and the file goes after the save.
-                    if let Some(message) = state.messages.get_mut(&entry.message) {
+                    if let Some(message) = state.message_mut(&entry.message) {
                         AttachmentHints::of_pending(&entry).apply(&mut attachment);
                         message.attachments.push(attachment);
                         changes.push(Change::MessageChanged(entry.message.clone()));
@@ -564,9 +564,9 @@ impl Store {
                     .push(format!("{room}: attachment {number} given up: {e}")),
             }
             match keep {
-                Some(updated) => state.pending_attachments[index] = updated,
+                Some(updated) => state.set_pending_attachment(index, updated),
                 None => {
-                    state.pending_attachments.remove(index);
+                    state.remove_pending_attachment(index);
                 }
             }
         }

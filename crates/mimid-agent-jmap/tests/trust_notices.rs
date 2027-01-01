@@ -373,11 +373,17 @@ async fn a_verification_and_a_new_device_are_notices_naming_the_system_chat_line
     let store = bob.chat.store();
     let (direct, made) = store.open_direct(store.new_key(), ALICE).await.unwrap();
     assert!(made);
-    bob.sync_until(async |bob| bob.chat.store().state().clients.contains_key(&key_of(&a1)))
-        .await;
+    bob.sync_until(async |bob| {
+        bob.chat
+            .store()
+            .state()
+            .clients()
+            .contains_key(&key_of(&a1))
+    })
+    .await;
     assert!(store.verify_client(&key_of(&a1)).await.unwrap());
     store.save().await.unwrap();
-    let group = store.state().clients[&key_of(&a1)]
+    let group = store.state().clients()[&key_of(&a1)]
         .fingerprint
         .clone()
         .unwrap()[..5]
@@ -409,12 +415,12 @@ async fn a_verification_and_a_new_device_are_notices_naming_the_system_chat_line
         bob.chat
             .store()
             .state()
-            .clients
+            .clients()
             .get(&key_of(&a2))
             .is_some_and(|c| c.fingerprint.is_some())
     })
     .await;
-    let fingerprint = store.state().clients[&key_of(&a2)]
+    let fingerprint = store.state().clients()[&key_of(&a2)]
         .fingerprint
         .clone()
         .unwrap();
@@ -540,13 +546,13 @@ async fn a_new_device_in_three_shared_rooms_is_one_notice_in_the_system_chat() {
         bob.chat
             .store()
             .state()
-            .clients
+            .clients()
             .get(&key_of(&a2))
             .is_some_and(|c| c.fingerprint.is_some())
     })
     .await;
     let store = bob.chat.store();
-    let fingerprint = store.state().clients[&key_of(&a2)]
+    let fingerprint = store.state().clients()[&key_of(&a2)]
         .fingerprint
         .clone()
         .unwrap();
@@ -559,7 +565,7 @@ async fn a_new_device_in_three_shared_rooms_is_one_notice_in_the_system_chat() {
     assert_eq!(bob.system_notices(&text).await.len(), 1);
     let stored = store
         .state()
-        .messages
+        .messages()
         .values()
         .filter(|m| m.body == text)
         .count();
@@ -665,7 +671,11 @@ async fn the_system_chat_keeps_the_server_apart_and_comes_back_new() {
         "forbidden",
         "{answer}"
     );
-    assert_eq!(bob.chat.store().state().rooms.len(), 1, "no room was made");
+    assert_eq!(
+        bob.chat.store().state().rooms().len(),
+        1,
+        "no room was made"
+    );
 
     // A Message created there is a command (bead mimid-7n7n.31): it
     // stays as the owner's, its answer is a notice of the server's after
@@ -753,7 +763,11 @@ async fn the_system_chat_keeps_the_server_apart_and_comes_back_new() {
     assert_eq!(answer["destroyed"], json!([system.as_ref()]), "{answer}");
     assert_eq!(bob.chat.system_chat_id(), None);
     assert!(
-        store.state().messages.values().all(|m| m.notice.is_none()),
+        store
+            .state()
+            .messages()
+            .values()
+            .all(|m| m.notice.is_none()),
         "its notices went with it"
     );
     let gone = bob.call("ChatContact/get", json!({"ids": [contact]})).await;
@@ -846,7 +860,7 @@ async fn the_system_chat_takes_commands_and_never_sends_them() {
     let state = store.state();
     let system = state.system_chat.as_ref().unwrap().key.clone();
     let records: Vec<_> = state
-        .messages
+        .messages()
         .values()
         .filter(|m| m.room == system)
         .collect();
@@ -856,7 +870,7 @@ async fn the_system_chat_takes_commands_and_never_sends_them() {
         "no record of the system Chat has a MIMI message ID"
     );
     assert!(
-        !state.rooms.contains_key(&system),
+        !state.rooms().contains_key(&system),
         "the system Chat is no room"
     );
 }

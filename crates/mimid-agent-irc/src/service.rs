@@ -731,7 +731,7 @@ impl Session {
         let mut found: Vec<(u64, Pack)> = Vec::new();
         {
             let state = self.shared.store.state();
-            for message in state.messages.values() {
+            for message in state.messages().values() {
                 if only.as_ref().is_some_and(|room| *room != message.room) {
                     continue;
                 }
@@ -836,7 +836,7 @@ impl Session {
         let attachment = {
             let state = self.shared.store.state();
             state
-                .messages
+                .messages()
                 .get(&key)
                 .and_then(|m| m.attachments.get(nth - 1).cloned())
         };
@@ -968,7 +968,7 @@ impl Session {
             .shared
             .store
             .state()
-            .rooms
+            .rooms()
             .values()
             .find(|room| room.uri == uri || normal.as_deref() == Some(room.uri.as_str()))
             .map(|room| room.uri.clone())?;
@@ -1161,7 +1161,7 @@ fn channel_of_uri(locks: &impl Locks, uri: &str) -> Option<String> {
     let normal = mimid_agent_store::catalogue::scan::room_uri(uri);
     let state = locks.state();
     let key = state
-        .rooms
+        .rooms()
         .values()
         .find(|room| room.uri == uri || normal.as_deref() == Some(room.uri.as_str()))
         .map(|room| room.key.clone());
@@ -1181,7 +1181,7 @@ impl Session {
                 .shared
                 .store
                 .state()
-                .rooms
+                .rooms()
                 .get(&key)
                 .map(|room| room.uri.clone());
         }
@@ -1210,7 +1210,7 @@ pub(crate) fn rooms_listed(locks: &impl Locks) -> Vec<(String, Option<String>, R
     let state = locks.state();
     let names = locks.names();
     state
-        .rooms
+        .rooms()
         .values()
         .map(|room| {
             (

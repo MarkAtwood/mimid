@@ -590,7 +590,7 @@ fn deleting_the_message_leaves_its_sightings() {
     assert!(state.expire_message("M1").is_some());
     assert!(state.retract_message("M2", 5));
     assert!(state.remove_room("R").is_some());
-    assert!(state.messages.is_empty());
+    assert!(state.messages().is_empty());
     assert_eq!(shape(&state), before);
     db.save(&state).unwrap();
     let mut db = open(&path);

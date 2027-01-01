@@ -61,7 +61,7 @@ async fn record(store: &Store, body: &str) -> Message {
     common::until_probe(&format!("the record {body:?}"), store, || async {
         store
             .state()
-            .messages
+            .messages()
             .values()
             .find(|m| m.body == body)
             .cloned()
@@ -169,7 +169,7 @@ async fn topics_through_jmap_and_irc() {
         !alice
             .store
             .state()
-            .messages
+            .messages()
             .values()
             .any(|m| m.body == "never"),
         "a refused create sent nothing"

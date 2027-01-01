@@ -383,8 +383,8 @@ fn two_users_rows_in_the_same_tables_are_apart() {
     let read_bob = bob.load(BOB).unwrap().expect("bob's store");
     assert_eq!(read_alice.next_seq, 8);
     assert_eq!(read_bob.next_seq, 40);
-    assert_eq!(read_alice.rooms["R1"].uri, "mimi://a.example/r/alices");
-    assert_eq!(read_bob.rooms["R1"].uri, "mimi://a.example/r/bobs");
+    assert_eq!(read_alice.rooms()["R1"].uri, "mimi://a.example/r/alices");
+    assert_eq!(read_bob.rooms()["R1"].uri, "mimi://a.example/r/bobs");
     let rows: i64 = Connection::open(&path)
         .unwrap()
         .query_row("SELECT count(*) FROM rooms WHERE key = 'R1'", [], |r| {

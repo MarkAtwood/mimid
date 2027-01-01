@@ -236,7 +236,7 @@ async fn sync_until(
 fn key_of(store: &Store, body: &str) -> Option<Key> {
     store
         .state()
-        .messages
+        .messages()
         .values()
         .find(|m| m.body == body)
         .map(|m| m.key.clone())
@@ -319,7 +319,7 @@ async fn send_status(
 }
 
 fn id_of(store: &Store, key: &str) -> MessageId {
-    MessageId(store.state().messages[key].mimi_id.unwrap().0)
+    MessageId(store.state().messages()[key].mimi_id.unwrap().0)
 }
 
 #[tokio::test]
@@ -344,14 +344,14 @@ async fn another_members_report_fills_delivery_receipts_in_order() {
     )
     .await;
     sync_until(&pair.alice, &pair.changes, "delivered receipt", |store| {
-        store.state().messages[&key]
+        store.state().messages()[&key]
             .delivery_receipts
             .values()
             .any(|receipt| receipt.delivered_at.is_some())
     })
     .await;
     let bob_key = pair.alice.state().person_of_user(BOB).cloned().unwrap();
-    let receipt = pair.alice.state().messages[&key].delivery_receipts[&bob_key].clone();
+    let receipt = pair.alice.state().messages()[&key].delivery_receipts[&bob_key].clone();
     assert!(receipt.delivered_at.is_some());
     assert_eq!(receipt.read_at, None);
     assert_eq!(receipt.read_disposition, None);
@@ -372,7 +372,7 @@ async fn another_members_report_fills_delivery_receipts_in_order() {
     })
     .await;
     assert_eq!(
-        pair.alice.state().messages[&key].delivery_receipts[&bob_key].delivered_at,
+        pair.alice.state().messages()[&key].delivery_receipts[&bob_key].delivered_at,
         first_delivered
     );
 
@@ -384,12 +384,12 @@ async fn another_members_report_fills_delivery_receipts_in_order() {
     )
     .await;
     sync_until(&pair.alice, &pair.changes, "read receipt", |store| {
-        store.state().messages[&key].delivery_receipts[&bob_key]
+        store.state().messages()[&key].delivery_receipts[&bob_key]
             .read_at
             .is_some()
     })
     .await;
-    let receipt = pair.alice.state().messages[&key].delivery_receipts[&bob_key].clone();
+    let receipt = pair.alice.state().messages()[&key].delivery_receipts[&bob_key].clone();
     assert!(receipt.delivered_at.is_some(), "read implies delivered");
     assert_eq!(receipt.read_disposition.as_deref(), Some("displayed"));
 
@@ -401,12 +401,12 @@ async fn another_members_report_fills_delivery_receipts_in_order() {
     )
     .await;
     sync_until(&pair.alice, &pair.changes, "unread report", |store| {
-        store.state().messages[&key].delivery_receipts[&bob_key]
+        store.state().messages()[&key].delivery_receipts[&bob_key]
             .read_at
             .is_none()
     })
     .await;
-    let receipt = pair.alice.state().messages[&key].delivery_receipts[&bob_key].clone();
+    let receipt = pair.alice.state().messages()[&key].delivery_receipts[&bob_key].clone();
     assert!(receipt.delivered_at.is_some(), "unread keeps delivery");
     assert_eq!(receipt.read_at, None);
     assert_eq!(receipt.read_disposition, None);
@@ -421,7 +421,7 @@ async fn receipt_sharing_false_keeps_delivery_but_hides_read_state() {
     let mimi_id = id_of(&pair.alice, &key);
     {
         let mut state = pair.alice.state();
-        let room = state.rooms.get_mut(&pair.room_a).unwrap();
+        let room = state.room_mut(&pair.room_a).unwrap();
         room.ext.insert(
             "jmap".to_owned(),
             serde_json::json!({"receiptSharing": false}),
@@ -442,7 +442,7 @@ async fn receipt_sharing_false_keeps_delivery_but_hides_read_state() {
     })
     .await;
     let state = pair.alice.state();
-    let receipts = &state.messages[&key].delivery_receipts;
+    let receipts = &state.messages()[&key].delivery_receipts;
     assert_eq!(receipts.len(), 1, "{receipts:?}");
     let receipt = receipts.values().next().unwrap();
     assert!(
@@ -459,7 +459,7 @@ async fn an_unresolved_id_is_ignored_and_a_malformed_report_is_not_stored() {
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let pair = pair(&server, dir.path()).await;
     let key = send(&pair, true, "hello").await;
-    let before = pair.alice.state().messages[&key].clone();
+    let before = pair.alice.state().messages()[&key].clone();
 
     send_status(
         &pair.bob,
@@ -514,12 +514,13 @@ async fn an_unresolved_id_is_ignored_and_a_malformed_report_is_not_stored() {
 
     let state = pair.alice.state();
     assert_eq!(
-        state.messages[&key], before,
+        state.messages()[&key],
+        before,
         "unresolved ID changed nothing"
     );
     assert_eq!(
         state
-            .messages
+            .messages()
             .values()
             .filter(|m| m.body == "marker")
             .count(),
@@ -527,14 +528,14 @@ async fn an_unresolved_id_is_ignored_and_a_malformed_report_is_not_stored() {
     );
     assert!(
         !state
-            .messages
+            .messages()
             .values()
             .any(|m| m.mimi_id == Some(Octets([0x5a; 32]))),
         "the unresolved status report itself was stored as a message"
     );
     assert!(
         !state
-            .messages
+            .messages()
             .values()
             .any(|m| m.mimi_id == Some(Octets(bad_id.0))),
         "the malformed status report was stored as a message"
@@ -563,7 +564,7 @@ async fn read_position_queues_a_receipt_and_sync_sends_it() {
     assert_eq!(pending.len(), 1, "{pending:?}");
     assert_eq!(
         pending[0].message,
-        pair.bob.state().messages[&bob_key].mimi_id.unwrap()
+        pair.bob.state().messages()[&bob_key].mimi_id.unwrap()
     );
     pair.bob.save().await.unwrap();
 
@@ -571,7 +572,7 @@ async fn read_position_queues_a_receipt_and_sync_sends_it() {
     assert!(pair.bob.state().pending_receipts.is_empty());
 
     sync_until(&pair.alice, &pair.changes, "bob's read receipt", |store| {
-        store.state().messages[&key]
+        store.state().messages()[&key]
             .delivery_receipts
             .values()
             .any(|receipt| receipt.read_at.is_some())
@@ -579,7 +580,7 @@ async fn read_position_queues_a_receipt_and_sync_sends_it() {
     .await;
     let alice_bob = pair.alice.state().person_of_user(BOB).cloned().unwrap();
     assert!(
-        pair.alice.state().messages[&key].delivery_receipts[&alice_bob]
+        pair.alice.state().messages()[&key].delivery_receipts[&alice_bob]
             .read_at
             .is_some()
     );
@@ -601,7 +602,7 @@ async fn receipt_sharing_false_suppresses_the_outbound_report() {
     let bob_key = key_of(&pair.bob, "quietly read").unwrap();
     {
         let mut state = pair.bob.state();
-        let room = state.rooms.get_mut(&pair.room_b).unwrap();
+        let room = state.room_mut(&pair.room_b).unwrap();
         room.ext.insert(
             "jmap".to_owned(),
             serde_json::json!({"receiptSharing": false}),
@@ -618,7 +619,7 @@ async fn receipt_sharing_false_suppresses_the_outbound_report() {
     })
     .await;
     assert!(
-        pair.alice.state().messages[&key]
+        pair.alice.state().messages()[&key]
             .delivery_receipts
             .is_empty()
     );
@@ -714,7 +715,7 @@ async fn a_forbidden_room_sends_no_receipt() {
     })
     .await;
     assert!(
-        pair.alice.state().messages[&key]
+        pair.alice.state().messages()[&key]
             .delivery_receipts
             .is_empty()
     );
@@ -747,7 +748,7 @@ async fn pending_receipts_survive_reopening_the_store() {
         .room_of_uri(&pair.room_uri)
         .cloned()
         .expect("bob's room survives too");
-    assert!(bob.state().rooms.contains_key(&room_b));
+    assert!(bob.state().rooms().contains_key(&room_b));
     bob.sync().await.unwrap();
     assert!(bob.state().pending_receipts.is_empty());
 
@@ -756,7 +757,7 @@ async fn pending_receipts_survive_reopening_the_store() {
         &pair.changes,
         "the restarted receipt",
         |store| {
-            store.state().messages[&key]
+            store.state().messages()[&key]
                 .delivery_receipts
                 .values()
                 .any(|receipt| receipt.read_at.is_some())
@@ -765,7 +766,7 @@ async fn pending_receipts_survive_reopening_the_store() {
     .await;
     let alice_bob = pair.alice.state().person_of_user(BOB).cloned().unwrap();
     assert!(
-        pair.alice.state().messages[&key].delivery_receipts[&alice_bob]
+        pair.alice.state().messages()[&key].delivery_receipts[&alice_bob]
             .read_at
             .is_some()
     );
@@ -807,11 +808,11 @@ async fn an_own_client_read_needs_no_share_reads_and_sends_no_duplicate() {
     )
     .await;
     sync_until(&pair.bob, &pair.changes, "the own-client read", |store| {
-        store.state().messages[&bob_key].read_at.is_some()
+        store.state().messages()[&bob_key].read_at.is_some()
     })
     .await;
     let state = pair.bob.state();
-    let message = &state.messages[&bob_key];
+    let message = &state.messages()[&bob_key];
     assert_eq!(message.read_disposition.as_deref(), Some("displayed"));
     // The client that read it sent the report; this device sends none.
     assert!(state.pending_receipts.is_empty());
@@ -860,10 +861,10 @@ async fn an_own_client_read_burns_a_burn_on_read_message() {
     )
     .await;
     sync_until(&pair.bob, &pair.changes, "the own-client burn", |store| {
-        !store.state().messages.contains_key(&bob_key)
+        !store.state().messages().contains_key(&bob_key)
     })
     .await;
-    assert!(!pair.bob.state().messages.contains_key(&bob_key));
+    assert!(!pair.bob.state().messages().contains_key(&bob_key));
     assert!(pair.bob.state().pending_receipts.is_empty());
 }
 
@@ -910,11 +911,11 @@ async fn an_own_client_read_starts_an_expiry_after_reading() {
     )
     .await;
     sync_until(&pair.bob, &pair.changes, "the own-client read", |store| {
-        store.state().messages[&bob_key].read_at.is_some()
+        store.state().messages()[&bob_key].read_at.is_some()
     })
     .await;
     let state = pair.bob.state();
-    let message = &state.messages[&bob_key];
+    let message = &state.messages()[&bob_key];
     let read_at = message.read_at.unwrap();
     assert_eq!(message.read_disposition.as_deref(), Some("displayed"));
     assert!(state.pending_receipts.is_empty());

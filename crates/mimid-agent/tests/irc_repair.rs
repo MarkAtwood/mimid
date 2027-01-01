@@ -86,7 +86,7 @@ async fn says(from: &mut Irc, target: &str, text: &str, to: &mut Irc, mask: &str
 fn uri_of(store: &Store, name: &str) -> Option<String> {
     store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|r| r.name.as_deref() == Some(name))
         .map(|r| r.uri.clone())

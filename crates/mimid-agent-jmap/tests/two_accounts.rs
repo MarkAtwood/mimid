@@ -634,7 +634,7 @@ async fn two_accounts_chat_through_jmap() {
         .chat
         .store()
         .state()
-        .messages
+        .messages()
         .values()
         .find(|m| m.body == "*hi*")
         .cloned()
@@ -1854,7 +1854,7 @@ async fn a_call_room_is_not_a_chat() {
     store.save().await.unwrap();
     alice.chat.sync().await.unwrap();
     assert!(
-        store.state().rooms.contains_key(&call.key),
+        store.state().rooms().contains_key(&call.key),
         "the store keeps the call's room"
     );
     assert_eq!(
@@ -1885,7 +1885,9 @@ async fn a_call_room_is_not_a_chat() {
         "bob's call room is not a Chat either"
     );
     assert_eq!(
-        bob.chat.store().state().rooms[&bob_call].parent.as_deref(),
+        bob.chat.store().state().rooms()[&bob_call]
+            .parent
+            .as_deref(),
         alice
             .chat
             .room_of_chat(&Id::from(chat_a.as_str()))

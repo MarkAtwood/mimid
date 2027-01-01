@@ -466,7 +466,7 @@ fn did_keys_of(state: &mimid_agent_store::State, uri: &str) -> Vec<String> {
     }
     state
         .person_of_user(uri)
-        .and_then(|key| state.people.get(key))
+        .and_then(|key| state.people().get(key))
         .map(|person| person.did_keys.clone())
         .unwrap_or_default()
 }
@@ -1301,7 +1301,7 @@ impl Session {
         let state = self.shared.store.state();
         state
             .room_of_uri(uri)
-            .and_then(|key| state.rooms.get(key))
+            .and_then(|key| state.rooms().get(key))
             .is_some_and(|room| room.status == RoomStatus::Leaving)
     }
 
@@ -1521,7 +1521,7 @@ impl Session {
         self.shared
             .store
             .state()
-            .rooms
+            .rooms()
             .get(key)
             .is_none_or(|room| room.may_send(&user))
     }
@@ -1541,7 +1541,7 @@ impl Session {
         let at = crate::render::now_ms();
         {
             let mut state = self.shared.store.state();
-            if let Some(room) = state.rooms.get_mut(&key) {
+            if let Some(room) = state.room_mut(&key) {
                 self.shared.names().set_hidden_at(room, at);
             }
         }
@@ -1817,7 +1817,7 @@ impl Session {
             .shared
             .store
             .state()
-            .messages
+            .messages()
             .get(&key)
             .is_some_and(|m| m.sender == mimid_agent_store::record::Sender::User(me.uri.clone()));
         if !own {
@@ -1912,7 +1912,7 @@ impl Session {
             result.map(|(_, outcome)| outcome)
         } else if let Some(reaction) = unreact {
             let me = self.me();
-            let own = store.state().messages.get(&message).and_then(|m| {
+            let own = store.state().messages().get(&message).and_then(|m| {
                 m.reactions
                     .iter()
                     .find(|r| r.sender == me.uri && r.reaction == reaction)
@@ -1969,7 +1969,7 @@ impl Session {
                 .shared
                 .store
                 .state()
-                .rooms
+                .rooms()
                 .get(&key)
                 .map_or((false, false), |room| (room.discoverable, room.open_join));
             self.numeric("324", &[&channel, &crate::render::channel_modes(access)]);
@@ -2064,7 +2064,7 @@ impl Session {
                     .shared
                     .store
                     .state()
-                    .bans
+                    .bans()
                     .values()
                     .filter(|b| b.room == key)
                     .map(|b| b.user.clone())
@@ -2101,7 +2101,7 @@ impl Session {
         } else {
             let ban = store
                 .state()
-                .bans
+                .bans()
                 .values()
                 .find(|b| b.room == key && b.user == user)
                 .map(|b| b.key.clone());
@@ -2960,7 +2960,7 @@ impl Session {
         if let Some(was) = live {
             let since = state
                 .person_of_user(&was.who.uri)
-                .and_then(|key| state.people.get(key))
+                .and_then(|key| state.people().get(key))
                 .and_then(|person| names.since(person));
             entries.push(WhoWas {
                 who: was.who,
@@ -2971,7 +2971,7 @@ impl Session {
             });
         }
         let mut older: Vec<(u64, WhoWas)> = Vec::new();
-        for person in state.people.values() {
+        for person in state.people().values() {
             for had in names.had(person) {
                 if crate::names::fold(&had.nick) != folded {
                     continue;
@@ -3301,7 +3301,7 @@ impl Session {
                     } else {
                         let person = state
                             .person_of_user(uri)
-                            .and_then(|key| state.people.get(key));
+                            .and_then(|key| state.people().get(key));
                         (
                             person.and_then(|person| person.did.clone()),
                             person
@@ -3314,7 +3314,7 @@ impl Session {
                 let state = self.shared.store.state();
                 let person = state
                     .person_of_user(uri)
-                    .and_then(|person| state.people.get(person))?;
+                    .and_then(|person| state.people().get(person))?;
                 match key {
                     // The name this user gave this person, which is
                     // what the registry's key is for: a nick is the
@@ -3334,7 +3334,7 @@ impl Session {
                     return None;
                 }
                 let state = self.shared.store.state();
-                state.rooms.get(room).and_then(|room| room.name.clone())
+                state.rooms().get(room).and_then(|room| room.name.clone())
             }
         }
     }
@@ -3589,7 +3589,7 @@ impl Session {
             let state = self.shared.store.state();
             state
                 .person_of_user(&uri)
-                .and_then(|person| state.people.get(person))
+                .and_then(|person| state.people().get(person))
                 .and_then(|person| person.clients)
         };
         if reachable == Some(0) {

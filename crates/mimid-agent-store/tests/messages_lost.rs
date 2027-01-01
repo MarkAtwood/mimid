@@ -150,7 +150,7 @@ async fn open_bob(server: &Server, dir: &Path) -> Store {
 fn lost_notices(store: &Store) -> Vec<String> {
     store
         .state()
-        .messages
+        .messages()
         .values()
         .filter(|m| m.sender == Sender::Agent && m.body.contains("could not be delivered"))
         .map(|m| m.body.clone())
@@ -173,9 +173,9 @@ async fn one_notice_for_messages_lost_while_away() {
     alice.invite(&room, BOB).await.unwrap();
     alice.send_text(&room, "before").await.unwrap();
     let mut watch = server.changes.watch(&bob);
-    while !bob.state().messages.values().any(|m| m.body == "before") {
+    while !bob.state().messages().values().any(|m| m.body == "before") {
         bob.sync().await.unwrap();
-        if bob.state().messages.values().any(|m| m.body == "before") {
+        if bob.state().messages().values().any(|m| m.body == "before") {
             break;
         }
         watch.again("bob to join and read").await;

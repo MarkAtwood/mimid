@@ -77,10 +77,10 @@ impl ChangeHook for Seen {
             for change in changes {
                 let missing = match change {
                     Change::MessageAdded(k) | Change::MessageChanged(k) => {
-                        !state.messages.contains_key(k)
+                        !state.messages().contains_key(k)
                     }
-                    Change::RoomAdded(k) => !state.rooms.contains_key(k),
-                    Change::PersonAdded(k) => !state.people.contains_key(k),
+                    Change::RoomAdded(k) => !state.rooms().contains_key(k),
+                    Change::PersonAdded(k) => !state.people().contains_key(k),
                     _ => false,
                 };
                 if missing {
@@ -135,7 +135,7 @@ fn records(state: &State) -> Records {
     Records {
         user: state.user.clone(),
         rooms: state
-            .rooms
+            .rooms()
             .values()
             .cloned()
             .map(|mut r| {
@@ -149,7 +149,7 @@ fn records(state: &State) -> Records {
             c
         }),
         people: state
-            .people
+            .people()
             .values()
             .cloned()
             .map(|mut p| {
@@ -160,7 +160,7 @@ fn records(state: &State) -> Records {
         // A device's `lastSeen` moving alone is not published (the
         // store's `Change::ClientChanged`), so the mirror's lags by design.
         clients: state
-            .clients
+            .clients()
             .values()
             .cloned()
             .map(|mut c| {
@@ -170,7 +170,7 @@ fn records(state: &State) -> Records {
             })
             .collect(),
         messages: state
-            .messages
+            .messages()
             .values()
             .cloned()
             .map(|mut m| {
@@ -179,7 +179,7 @@ fn records(state: &State) -> Records {
             })
             .collect(),
         bans: state
-            .bans
+            .bans()
             .values()
             .cloned()
             .map(|mut b| {
@@ -188,7 +188,7 @@ fn records(state: &State) -> Records {
             })
             .collect(),
         read_positions: state
-            .read_positions
+            .read_positions()
             .values()
             .cloned()
             .map(|mut r| {
@@ -326,8 +326,7 @@ async fn the_mirror_is_the_stores_records_less_ext() {
     );
     store
         .state()
-        .rooms
-        .get_mut(&before.key)
+        .room_mut(&before.key)
         .unwrap()
         .ext
         .insert("irc".to_owned(), serde_json::json!({"channel": "#before"}));
@@ -339,7 +338,7 @@ async fn the_mirror_is_the_stores_records_less_ext() {
     assert_eq!(client.boot(), Some(store.boot()));
     assert_eq!(seen.reloads.load(Ordering::SeqCst), 1, "the first load");
     assert!(
-        client.state().rooms[&before.key].ext.is_empty(),
+        client.state().rooms()[&before.key].ext.is_empty(),
         "no ext crosses the socket"
     );
     settled(&client, store, &seen).await;
@@ -350,7 +349,7 @@ async fn the_mirror_is_the_stores_records_less_ext() {
         .await
         .unwrap();
     assert!(
-        client.state().rooms.contains_key(&room.key),
+        client.state().rooms().contains_key(&room.key),
         "the room made is in the mirror when the answer comes"
     );
     let sent = client
@@ -522,12 +521,17 @@ async fn agent_stopped_reads_answer_writes_are_refused_and_nothing_is_queued() {
     settled(&client, &again.store, &seen).await;
     {
         let state = again.store.state();
-        assert!(!state.rooms.contains_key(&lost_room));
-        assert!(!state.messages.contains_key(&lost_message));
-        assert!(state.messages.values().all(|m| m.body != "sent while down"));
+        assert!(!state.rooms().contains_key(&lost_room));
+        assert!(!state.messages().contains_key(&lost_message));
         assert!(
             state
-                .rooms
+                .messages()
+                .values()
+                .all(|m| m.body != "sent while down")
+        );
+        assert!(
+            state
+                .rooms()
                 .values()
                 .all(|r| r.subject.as_deref() != Some("while down"))
         );
@@ -584,7 +588,7 @@ async fn a_new_boot_reloads_the_mirror() {
         "a number from before the reload is too old"
     );
     settled(&client, &again.store, &seen).await;
-    assert!(client.state().people.contains_key(&made_away));
+    assert!(client.state().people().contains_key(&made_away));
     drop(client);
     again.stop().await;
 }
@@ -624,7 +628,7 @@ async fn too_old_reloads_the_mirror() {
     assert_eq!(seen.reloads.load(Ordering::SeqCst), 2);
     assert_eq!(client.boot(), boot, "the same run, the same connection");
     settled(&client, store, &seen).await;
-    assert!(client.state().people.len() > mimid_agent_store::feed::MAX_LOGGED_CHANGES);
+    assert!(client.state().people().len() > mimid_agent_store::feed::MAX_LOGGED_CHANGES);
     drop(client);
     alice.stop().await;
 }
@@ -869,7 +873,7 @@ async fn scenario(api: &dyn StoreApi, settle: impl AsyncFnOnce(&str)) -> Vec<ser
         page.messages.iter().map(|m| n.of(m)).collect::<Vec<_>>()
     ));
     let state = api.state();
-    out.push(n.of(&state.rooms[&room.key]));
+    out.push(n.of(&state.rooms()[&room.key]));
     out
 }
 
@@ -990,7 +994,7 @@ async fn subject_read_back(store: &Store, key: &str) {
     common::until_store("the subject read back", store, |store| {
         store
             .state()
-            .rooms
+            .rooms()
             .get(key)
             .is_some_and(|r| r.subject.as_deref() == Some("parity subject"))
     })
@@ -1091,7 +1095,7 @@ async fn the_catalogue_through_the_client_is_the_stores() {
     .await;
     {
         let state = store.state();
-        let made = &state.rooms[&room.key];
+        let made = &state.rooms()[&room.key];
         assert!(made.discoverable && made.open_join, "{made:?}");
     }
 
@@ -1128,7 +1132,7 @@ async fn the_catalogue_through_the_client_is_the_stores() {
     until_mirror(&client, store, "the access read back", |c, s| {
         let shut = |state: &State| {
             state
-                .rooms
+                .rooms()
                 .get(&room.key)
                 .is_some_and(|r| !r.discoverable && !r.open_join)
         };

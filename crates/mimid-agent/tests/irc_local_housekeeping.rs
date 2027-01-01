@@ -83,7 +83,7 @@ async fn answer(irc: &mut Irc, command: &str) -> Vec<String> {
 fn record(store: &Store, uri: &str) -> Option<(RoomStatus, Vec<String>)> {
     store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|r| r.uri == uri)
         .map(|r| {
@@ -97,7 +97,7 @@ fn record(store: &Store, uri: &str) -> Option<(RoomStatus, Vec<String>)> {
 fn key_of(store: &Store, uri: &str) -> Option<Key> {
     store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|r| r.uri == uri)
         .map(|r| r.key.clone())
@@ -107,7 +107,7 @@ fn key_of(store: &Store, uri: &str) -> Option<Key> {
 fn uri_of(store: &Store, name: &str) -> Option<String> {
     store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|r| r.name.as_deref() == Some(name))
         .map(|r| r.uri.clone())
@@ -120,7 +120,7 @@ fn bodies(store: &Store, uri: &str) -> Vec<String> {
     };
     store
         .state()
-        .messages
+        .messages()
         .values()
         .filter(|m| m.room == key)
         .map(|m| m.body.clone())
@@ -220,7 +220,7 @@ async fn read_up_to(bob: &Running, uri: &str, body: &str) {
     let message = bob
         .store
         .state()
-        .messages
+        .messages()
         .values()
         .find(|m| m.room == room && m.body == body)
         .map(|m| m.key.clone())
@@ -237,7 +237,7 @@ fn positions(bob: &Running, uri: &str) -> usize {
     };
     bob.store
         .state()
-        .read_positions
+        .read_positions()
         .values()
         .filter(|p| p.room == room)
         .count()
@@ -407,9 +407,9 @@ async fn delete_local_and_forget_read_through_the_service() {
     assert!(said.contains("you are still in it"), "{said}");
     {
         let state = bob.store.state();
-        assert!(!state.rooms.contains_key(&old));
-        assert!(!state.messages.values().any(|m| m.room == old));
-        assert!(!state.read_positions.values().any(|p| p.room == old));
+        assert!(!state.rooms().contains_key(&old));
+        assert!(!state.messages().values().any(|m| m.room == old));
+        assert!(!state.read_positions().values().any(|p| p.room == old));
     }
     assert_eq!(alice_view(&alice, &notes).await, before);
     assert!(before.1.contains(&BOB.to_owned()), "{before:?}");
@@ -560,8 +560,8 @@ async fn local_housekeeping_outside_the_agents_process() {
         "{}",
         deleted.raw
     );
-    assert!(!bob.store.state().rooms.contains_key(&old));
-    assert!(!bob.store.state().messages.values().any(|m| m.room == old));
+    assert!(!bob.store.state().rooms().contains_key(&old));
+    assert!(!bob.store.state().messages().values().any(|m| m.room == old));
     assert_eq!(alice_view(&alice, &notes).await, before);
 
     stop.send_replace(true);

@@ -108,12 +108,8 @@ impl Kind {
 fn without_ext(state: &State) -> State {
     let mut state = state.clone();
     state.ext.clear();
-    for person in state.people.values_mut() {
-        person.ext.clear();
-    }
-    for room in state.rooms.values_mut() {
-        room.ext.clear();
-    }
+    state.each_person_mut(|person| person.ext.clear());
+    state.each_room_mut(|room| room.ext.clear());
     state
 }
 
@@ -141,10 +137,10 @@ fn direct(key: &str, uri: &str, peer: &str) -> Room {
 fn state_with(people: Vec<Person>, rooms: Vec<Room>) -> State {
     let mut state = State::new(ME);
     for p in people {
-        state.people.insert(p.key.clone(), p);
+        state.insert_person(p);
     }
     for r in rooms {
-        state.rooms.insert(r.key.clone(), r);
+        state.insert_room(r);
     }
     state
 }
@@ -167,7 +163,7 @@ fn a_nick_survives_a_restart() {
         // carol's nick is one an older rule gave: not what the rule
         // makes now, so only a kept one can bring it back.
         let mut kept = kind.open(dir.path());
-        let carol = state.people.get_mut("P1").unwrap();
+        let carol = state.person_mut("P1").unwrap();
         kept.give_nick(carol, "carol-old", 1_000).unwrap();
         let names = loaded(kept, &mut state);
         let dave = names
@@ -175,20 +171,20 @@ fn a_nick_survives_a_restart() {
             .into_iter()
             .find(|i| i.uri == DAVE)
             .unwrap();
-        let dave_since = names.since(&state.people["P2"]).expect("dated");
+        let dave_since = names.since(&state.people()["P2"]).expect("dated");
         drop(names);
 
         let mut state = kind.restart(dir.path(), &state);
         let mut names = loaded(kind.open(dir.path()), &mut state);
         assert_eq!(names.nick(CAROL), "carol-old", "{kind:?}");
-        assert_eq!(names.since(&state.people["P1"]), Some(1_000), "{kind:?}");
+        assert_eq!(names.since(&state.people()["P1"]), Some(1_000), "{kind:?}");
         assert_eq!(names.nick(DAVE), dave.nick, "{kind:?}");
         assert_eq!(
-            names.since(&state.people["P2"]),
+            names.since(&state.people()["P2"]),
             Some(dave_since),
             "{kind:?}: the time it was given, not this run's"
         );
-        assert!(names.had(&state.people["P1"]).is_empty(), "{kind:?}");
+        assert!(names.had(&state.people()["P1"]).is_empty(), "{kind:?}");
     }
 }
 
@@ -200,7 +196,7 @@ fn the_users_own_nick_is_read_back() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = state_with(vec![person("P0", ME)], vec![]);
         let mut kept = kind.open(dir.path());
-        kept.give_nick(state.people.get_mut("P0").unwrap(), "alice-a", 7)
+        kept.give_nick(state.person_mut("P0").unwrap(), "alice-a", 7)
             .unwrap();
         let names = loaded(kept, &mut state);
         assert_eq!(names.own().nick, "alice-a", "{kind:?}");
@@ -222,15 +218,15 @@ fn a_kept_nick_two_people_claim_goes_to_the_first() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = state_with(vec![person("P1", CAROL), person("P2", DAVE)], vec![]);
         let mut kept = kind.open(dir.path());
-        kept.give_nick(state.people.get_mut("P1").unwrap(), "same", 1)
+        kept.give_nick(state.person_mut("P1").unwrap(), "same", 1)
             .unwrap();
-        kept.give_nick(state.people.get_mut("P2").unwrap(), "SAME", 2)
+        kept.give_nick(state.person_mut("P2").unwrap(), "SAME", 2)
             .unwrap();
         let mut names = loaded(kept, &mut state);
         assert_eq!(names.nick(CAROL), "same", "{kind:?}");
         let dave = names.nick(DAVE);
         assert!(is_nick(&dave) && dave != "SAME", "{kind:?}: {dave}");
-        let had = names.had(&state.people["P2"]);
+        let had = names.had(&state.people()["P2"]);
         assert_eq!(had.len(), 1, "{kind:?}: {had:?}");
         assert_eq!((had[0].nick.as_str(), had[0].from), ("SAME", Some(2)));
         drop(names);
@@ -239,7 +235,7 @@ fn a_kept_nick_two_people_claim_goes_to_the_first() {
         let mut names = loaded(kind.open(dir.path()), &mut state);
         assert_eq!(names.nick(CAROL), "same", "{kind:?}");
         assert_eq!(names.nick(DAVE), dave, "{kind:?}");
-        let had = names.had(&state.people["P2"]);
+        let had = names.had(&state.people()["P2"]);
         assert_eq!(had.len(), 1, "{kind:?}: history kept, nothing added");
         assert_eq!(had[0].nick, "SAME", "{kind:?}");
     }
@@ -268,8 +264,8 @@ fn channel_names_survive_a_restart() {
         drop(names);
 
         let mut state = kind.restart(dir.path(), &state);
-        state.rooms.get_mut("R1").unwrap().name = Some("renamed".into());
-        state.rooms.get_mut("R3").unwrap().status = RoomStatus::Left;
+        state.room_mut("R1").unwrap().name = Some("renamed".into());
+        state.room_mut("R3").unwrap().status = RoomStatus::Left;
         let names = loaded(kind.open(dir.path()), &mut state);
         assert_eq!(names.channel("R1"), Some("#lobby"), "{kind:?}");
         assert_eq!(names.channel("R2"), Some(second.as_str()), "{kind:?}");
@@ -277,7 +273,7 @@ fn channel_names_survive_a_restart() {
         drop(names);
 
         let mut state = kind.restart(dir.path(), &state);
-        state.rooms.get_mut("R3").unwrap().status = RoomStatus::Active;
+        state.room_mut("R3").unwrap().status = RoomStatus::Active;
         let names = loaded(kind.open(dir.path()), &mut state);
         assert_eq!(
             names.channel("R3"),
@@ -296,14 +292,14 @@ fn a_closed_query_survives_a_restart() {
         let mut state = state_with(vec![], vec![direct("D1", "mimi://a.example/r/d", CAROL)]);
         let mut names = loaded(kind.open(dir.path()), &mut state);
         assert_eq!(names.channel("D1"), None, "{kind:?}: a query");
-        names.set_hidden_at(state.rooms.get_mut("D1").unwrap(), 42);
+        names.set_hidden_at(state.room_mut("D1").unwrap(), 42);
         drop(names);
 
         let mut state = kind.restart(dir.path(), &state);
         let mut names = loaded(kind.open(dir.path()), &mut state);
-        assert_eq!(names.hidden_at(&state.rooms["D1"]), Some(42), "{kind:?}");
+        assert_eq!(names.hidden_at(&state.rooms()["D1"]), Some(42), "{kind:?}");
         names.room_forgotten("D1");
-        let forgotten = state.rooms.remove("D1").unwrap();
+        let forgotten = state.take_room("D1").unwrap();
         drop(names);
 
         // Out of process the record may come back under its key, and
@@ -311,9 +307,9 @@ fn a_closed_query_survives_a_restart() {
         let mut state = kind.restart(dir.path(), &state);
         let mut back = forgotten;
         back.ext.clear();
-        state.rooms.insert(back.key.clone(), back);
+        state.insert_room(back);
         let names = loaded(kind.open(dir.path()), &mut state);
-        assert_eq!(names.hidden_at(&state.rooms["D1"]), None, "{kind:?}");
+        assert_eq!(names.hidden_at(&state.rooms()["D1"]), None, "{kind:?}");
     }
 }
 
@@ -324,19 +320,19 @@ fn a_forgotten_persons_names_are_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = state_with(vec![person("P1", CAROL)], vec![]);
         let mut kept = kind.open(dir.path());
-        kept.give_nick(state.people.get_mut("P1").unwrap(), "carol-old", 1)
+        kept.give_nick(state.person_mut("P1").unwrap(), "carol-old", 1)
             .unwrap();
         let mut names = loaded(kept, &mut state);
         names.person_forgotten("P1");
-        let mut gone = state.people.remove("P1").unwrap();
+        let mut gone = state.take_person("P1").unwrap();
         drop(names);
 
         let mut state = kind.restart(dir.path(), &state);
         gone.ext.clear();
-        state.people.insert(gone.key.clone(), gone);
+        state.insert_person(gone);
         let kept = kind.open(dir.path());
-        assert_eq!(kept.nick(&state.people["P1"]), None, "{kind:?}");
-        assert!(kept.had(&state.people["P1"]).is_empty(), "{kind:?}");
+        assert_eq!(kept.nick(&state.people()["P1"]), None, "{kind:?}");
+        assert!(kept.had(&state.people()["P1"]).is_empty(), "{kind:?}");
     }
 }
 
@@ -406,7 +402,7 @@ fn two_instances_name_independently() {
             vec![room("R1", "mimi://a.example/r/one", "lobby")],
         );
         let mut kept = kind.open(dir.path());
-        kept.give_nick(state.people.get_mut("P1").unwrap(), "carol-one", 1)
+        kept.give_nick(state.person_mut("P1").unwrap(), "carol-one", 1)
             .unwrap();
         let mut first = loaded(kept, &mut state);
         first.note_system_shown(&mut state, "credential:1", 5);
@@ -425,7 +421,7 @@ fn two_instances_name_independently() {
         // The neighbour gets the records as the agent sends them to a
         // front end out of process, which is what it is.
         let mut theirs = without_ext(&state);
-        theirs.rooms.get_mut("R1").unwrap().name = Some("hall".into());
+        theirs.room_mut("R1").unwrap().name = Some("hall".into());
         let mut second = loaded(kind.neighbour(dir.path()), &mut theirs);
         let carol = second.nick(CAROL);
         assert_ne!(carol, "carol-one", "{kind:?}: not the first's nick");

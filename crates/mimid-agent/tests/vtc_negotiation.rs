@@ -264,7 +264,7 @@ async fn two_agents_negotiate_a_call_and_export_the_same_media_secret() {
             .room_of_uri(&call_room)
             .unwrap_or_else(|| panic!("alice should be in {call_room}"))
             .clone();
-        state.rooms[&key].parent.clone()
+        state.rooms()[&key].parent.clone()
     };
     assert_eq!(
         parent.as_deref(),

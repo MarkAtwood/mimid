@@ -184,14 +184,14 @@ async fn alice_says(server: &Server, store: &Store, room: &str, text: &str) {
 }
 
 fn stored(store: &Store, text: &str) -> bool {
-    store.state().messages.values().any(|m| m.body == text)
+    store.state().messages().values().any(|m| m.body == text)
 }
 
 /// The person record of `user` in `store`: (key, display name, blocked).
 fn person(store: &Store, user: &str) -> Option<(String, Option<String>, bool)> {
     store
         .state()
-        .people
+        .people()
         .values()
         .find(|p| p.user == user)
         .map(|p| (p.key.clone(), p.display_name.clone(), p.blocked))

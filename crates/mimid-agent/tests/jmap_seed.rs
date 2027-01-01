@@ -99,12 +99,12 @@ impl Bob {
 fn has_everything(store: &Store) -> bool {
     let state = store.state();
     let from_alice: Vec<_> = state
-        .messages
+        .messages()
         .values()
         .filter(|m| m.sender == Sender::User(ALICE.to_owned()))
         .map(|m| m.body.as_str())
         .collect();
-    let admin = state.rooms.values().any(|room| {
+    let admin = state.rooms().values().any(|room| {
         room.participants.iter().any(|p| {
             p.user == BOB
                 && p.role
@@ -112,7 +112,7 @@ fn has_everything(store: &Store) -> bool {
                     .is_some_and(|n| n == "admin")
         })
     });
-    let banned = state.bans.values().any(|b| b.user == CAROL);
+    let banned = state.bans().values().any(|b| b.user == CAROL);
     from_alice.len() == 2 && from_alice.contains(&EDITED) && admin && banned
 }
 
@@ -323,7 +323,7 @@ async fn alice_acts(server: &Server, dir: &std::path::Path, bob: &Store) -> Runn
         has_everything(store)
             && published_since(store, seq, |state, change| {
                 matches!(change, Change::BanAdded(key)
-                    if state.bans.get(key).is_some_and(|b| b.user == CAROL))
+                    if state.bans().get(key).is_some_and(|b| b.user == CAROL))
             })
     })
     .await;
@@ -372,15 +372,20 @@ async fn records_kept_with_jmap_off_are_shown_when_jmap_is_on_again() {
     let arrived: BTreeMap<String, u64> = bob
         .store
         .state()
-        .messages
+        .messages()
         .values()
         .map(|m| (m.key.clone(), m.received_at))
         .collect();
     {
         // Nothing of JMAP's is in the records.
         let state = bob.store.state();
-        assert!(state.rooms.values().all(|r| !r.ext.contains_key("jmap")));
-        assert!(state.messages.values().all(|m| !m.ext.contains_key("jmap")));
+        assert!(state.rooms().values().all(|r| !r.ext.contains_key("jmap")));
+        assert!(
+            state
+                .messages()
+                .values()
+                .all(|m| !m.ext.contains_key("jmap"))
+        );
     }
     bob.stop().await;
 
@@ -474,7 +479,7 @@ async fn records_kept_with_jmap_off_are_shown_when_jmap_is_on_again() {
         |store| {
             published_since(store, seq, |state, change| {
                 matches!(change, Change::MessageAdded(key)
-                    if state.messages.get(key).is_some_and(|m| m.body == THIRD))
+                    if state.messages().get(key).is_some_and(|m| m.body == THIRD))
             })
         },
     )
@@ -553,7 +558,7 @@ async fn members_and_roles_changed_while_jmap_was_off_come_from_the_record() {
     common::until_store("bob's store to hold the room", &bob.store, |store| {
         let state = store.state();
         state
-            .rooms
+            .rooms()
             .values()
             .any(|room| room.name.as_deref() == Some("changing") && room.participants.len() == 3)
     })
@@ -561,7 +566,7 @@ async fn members_and_roles_changed_while_jmap_was_off_come_from_the_record() {
     let room_key = bob
         .store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|room| room.name.as_deref() == Some("changing"))
         .unwrap()
@@ -609,7 +614,7 @@ async fn members_and_roles_changed_while_jmap_was_off_come_from_the_record() {
         &off.store,
         |store| {
             let state = store.state();
-            state.rooms.get(&room_key).is_some_and(|room| {
+            state.rooms().get(&room_key).is_some_and(|room| {
                 !room.participants.iter().any(|p| p.user == CAROL)
                     && room.participants.iter().any(|p| {
                         p.user == BOB
@@ -623,7 +628,7 @@ async fn members_and_roles_changed_while_jmap_was_off_come_from_the_record() {
     .await;
     {
         let state = off.store.state();
-        let kept = state.rooms[&room_key].ext["jmap"]["members"]
+        let kept = state.rooms()[&room_key].ext["jmap"]["members"]
             .as_array()
             .unwrap();
         assert_eq!(kept.len(), 3, "the old list is still in ext: {kept:?}");
@@ -696,7 +701,7 @@ async fn delivery_changed_while_jmap_was_off_comes_from_the_record() {
     common::until_store("bob's store to hold the room", &bob.store, |store| {
         let state = store.state();
         state
-            .rooms
+            .rooms()
             .values()
             .any(|room| room.name.as_deref() == Some("queued"))
     })
@@ -704,7 +709,7 @@ async fn delivery_changed_while_jmap_was_off_comes_from_the_record() {
     let room_key = bob
         .store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|room| room.name.as_deref() == Some("queued"))
         .unwrap()
@@ -740,7 +745,7 @@ async fn delivery_changed_while_jmap_was_off_comes_from_the_record() {
     bob.store.save().await.unwrap();
     {
         let state = bob.store.state();
-        let message = &state.messages[&id];
+        let message = &state.messages()[&id];
         assert_eq!(message.delivery, Delivery::Pending);
         assert_eq!(message.ext["jmap"]["deliveryState"], json!("pending"));
     }
@@ -755,7 +760,7 @@ async fn delivery_changed_while_jmap_was_off_comes_from_the_record() {
         |store| {
             let state = store.state();
             state
-                .messages
+                .messages()
                 .get(&id)
                 .is_some_and(|message| message.delivery == Delivery::Delivered)
         },
@@ -764,7 +769,7 @@ async fn delivery_changed_while_jmap_was_off_comes_from_the_record() {
     {
         let state = off.store.state();
         assert_eq!(
-            state.messages[&id].ext["jmap"]["deliveryState"],
+            state.messages()[&id].ext["jmap"]["deliveryState"],
             json!("pending")
         );
     }
@@ -774,7 +779,7 @@ async fn delivery_changed_while_jmap_was_off_comes_from_the_record() {
     let bob = Bob::start(&config(&server, BOB, dir.path(), "any")).await;
     let b = bob.client().await;
     let got = b.get("Message", Some(vec![&id])).await;
-    let record = bob.store.state().messages[&id].clone();
+    let record = bob.store.state().messages()[&id].clone();
     assert_eq!(record.delivery, Delivery::Delivered);
     assert_eq!(got[0]["deliveryState"], json!("delivered"), "{got:?}");
     assert_eq!(

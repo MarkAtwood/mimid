@@ -94,7 +94,7 @@ async fn record(store: &Store, requester: &str, target: &str) -> Option<ConsentR
 fn contact(store: &Store, user: &str) -> Option<(Option<String>, bool)> {
     store
         .state()
-        .people
+        .people()
         .values()
         .find(|p| p.user == user)
         .map(|p| (p.display_name.clone(), p.blocked))

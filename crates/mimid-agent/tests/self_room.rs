@@ -114,7 +114,7 @@ async fn barrier(store: &Store, room: &str, text: &str) {
     until_store(&format!("the record of {text:?}"), store, |store| {
         store
             .state()
-            .messages
+            .messages()
             .values()
             .any(|m| m.mimi_id.map(|o| o.0) == Some(id.0))
     })

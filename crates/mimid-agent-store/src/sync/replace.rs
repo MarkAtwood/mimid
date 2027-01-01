@@ -90,7 +90,7 @@ impl Store {
         let uri = &received.room;
         let mut state = self.state();
         let target = state.message_of_ref(room, &message_ref(replaces)).cloned();
-        let Some(stored) = target.and_then(|key| state.messages.get(&key).cloned()) else {
+        let Some(stored) = target.and_then(|key| state.messages().get(&key).cloned()) else {
             report.skipped.push(format!(
                 "{uri}: an edit or retraction of a message not stored here"
             ));
@@ -182,7 +182,7 @@ impl Store {
                 (stored.sender_client.clone(), stored.sender_trust),
                 edit,
             );
-            if let Some(message) = state.messages.get_mut(&key) {
+            if let Some(message) = state.message_mut(&key) {
                 message.sender_client = client;
                 message.sender_trust = trust;
             }
@@ -190,7 +190,7 @@ impl Store {
         match replacement {
             Replacement::Retraction => {
                 let taken = state
-                    .messages
+                    .messages()
                     .get(&key)
                     .map(|m| crate::store::blobs_of(&m.attachments))
                     .unwrap_or_default();
@@ -222,7 +222,7 @@ impl Store {
                 // What is reported is what is shown: the latest version.
                 let kept = keep_reportable(received, report);
                 state.edit_message(&key, text, body_type, at);
-                if let Some(message) = state.messages.get_mut(&key) {
+                if let Some(message) = state.message_mut(&key) {
                     message.withheld = withheld;
                     if kept.is_some() {
                         message.kept_frank = kept;

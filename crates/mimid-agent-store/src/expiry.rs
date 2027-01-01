@@ -431,9 +431,9 @@ impl Store {
     pub fn next_expiry(&self) -> Option<u64> {
         let state = self.state();
         state
-            .messages
+            .messages()
             .values()
-            .filter_map(|m| deadline(m, state.rooms.get(&m.room), &self.user))
+            .filter_map(|m| deadline(m, state.rooms().get(&m.room), &self.user))
             .min()
     }
 
@@ -444,9 +444,11 @@ impl Store {
     pub fn expire_due(&self, now: u64) -> Vec<Key> {
         let state = self.state();
         let due: Vec<Key> = state
-            .messages
+            .messages()
             .values()
-            .filter(|m| deadline(m, state.rooms.get(&m.room), &self.user).is_some_and(|d| d <= now))
+            .filter(|m| {
+                deadline(m, state.rooms().get(&m.room), &self.user).is_some_and(|d| d <= now)
+            })
             .map(|m| m.key.clone())
             .collect();
         drop(state);
@@ -529,7 +531,7 @@ impl Store {
     fn mark_read_inner(&self, key: &str, at: u64, disposition: &str, send_receipt: bool) -> Read {
         let (changed_expiry, burn, receipt) = {
             let mut state = self.state();
-            let Some(message) = state.messages.get_mut(key) else {
+            let Some(message) = state.message_mut(key) else {
                 return Read::NoSuchMessage;
             };
             let received = matches!(&message.sender, Sender::User(u) if *u != self.user);
@@ -571,7 +573,7 @@ impl Store {
     pub fn set_message_expiry(&self, key: &str, seconds: Option<u64>) -> bool {
         let seconds = seconds.filter(|s| *s > 0);
         let mut state = self.state();
-        let Some(room) = state.rooms.get_mut(key) else {
+        let Some(room) = state.room_mut(key) else {
             return false;
         };
         if room.message_expiry_seconds == seconds {

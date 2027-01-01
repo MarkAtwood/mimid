@@ -166,7 +166,7 @@ async fn no_admin_secret_reaches_the_log_or_stored_notices() {
     for store in [&daemon.alice, daemon.bob()] {
         let stored = store
             .state()
-            .messages
+            .messages()
             .values()
             .map(|message| message.body.as_str())
             .collect::<Vec<_>>()

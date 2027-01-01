@@ -939,29 +939,26 @@ async fn the_self_room_appears_in_no_frame() {
     // The second guard: a record the sync never makes.
     const ROOM_KEY: &str = "01SELFROOMKEYXXXXXXXXXXXXX";
     const POSITION_KEY: &str = "01SELFPOSITIONKEYXXXXXXXXX";
-    store.state().rooms.insert(
-        ROOM_KEY.to_owned(),
-        mimid_agent_store::record::Room {
-            key: ROOM_KEY.to_owned(),
-            uri: self_room.clone(),
-            name: Some("self".to_owned()),
-            subject: None,
-            subject_set: None,
-            status: mimid_agent_store::record::RoomStatus::Active,
-            participants: Vec::new(),
-            role_names: Default::default(),
-            role_capabilities: Default::default(),
-            message_expiry_seconds: None,
-            direct: false,
-            pending_direct_peer: None,
-            parent: None,
-            call: false,
-            discoverable: false,
-            open_join: false,
-            access_set: None,
-            ext: Default::default(),
-        },
-    );
+    store.state().insert_room(mimid_agent_store::record::Room {
+        key: ROOM_KEY.to_owned(),
+        uri: self_room.clone(),
+        name: Some("self".to_owned()),
+        subject: None,
+        subject_set: None,
+        status: mimid_agent_store::record::RoomStatus::Active,
+        participants: Vec::new(),
+        role_names: Default::default(),
+        role_capabilities: Default::default(),
+        message_expiry_seconds: None,
+        direct: false,
+        pending_direct_peer: None,
+        parent: None,
+        call: false,
+        discoverable: false,
+        open_join: false,
+        access_set: None,
+        ext: Default::default(),
+    });
     store.set_read_position(POSITION_KEY.to_owned(), ROOM_KEY.to_owned(), None, Some(1));
     store.save().await.unwrap();
     // A change after it: once it is seen, the one before was passed over.
@@ -1019,7 +1016,7 @@ async fn the_self_room_appears_in_no_frame() {
     for needle in [self_room.as_str(), ROOM_KEY, POSITION_KEY] {
         assert!(!fe.saw(needle), "{needle} reached the front end");
     }
-    assert!(store.state().read_positions.contains_key(POSITION_KEY));
+    assert!(store.state().read_positions().contains_key(POSITION_KEY));
     alice.stop().await;
 }
 
@@ -1429,7 +1426,7 @@ async fn a_store_action_outlives_its_connection_and_a_user_stop_waits_for_it() {
     tokio::time::timeout(
         WAIT,
         common::until_store("the room to be saved and published", &store, |store| {
-            let has_room = store.state().rooms.contains_key(&room_key);
+            let has_room = store.state().rooms().contains_key(&room_key);
             has_room
                 && store.changes_since(0).is_ok_and(|changes| {
                     changes.iter().any(|(_, change)| {
@@ -1442,7 +1439,7 @@ async fn a_store_action_outlives_its_connection_and_a_user_stop_waits_for_it() {
     .expect("the room was not made");
     let room = store
         .state()
-        .rooms
+        .rooms()
         .get(&room_key)
         .cloned()
         .expect("the room is in the store");

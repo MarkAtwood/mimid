@@ -202,7 +202,7 @@ impl Store {
         }
         let undone = self.state().undo_refused(refused, changes);
         for done in undone {
-            let Some(uri) = self.state().rooms.get(&done.room).map(|r| r.uri.clone()) else {
+            let Some(uri) = self.state().rooms().get(&done.room).map(|r| r.uri.clone()) else {
                 continue;
             };
             let reference = change_refused_notice_ref(&uri, &crate::blobs::hex(&done.mimi_id.0));
@@ -257,7 +257,7 @@ impl State {
             false
         });
         let key = retracted?;
-        let message = self.messages.get(&key)?;
+        let message = self.messages().get(&key)?;
         let changed = match message.deleted {
             Some(deletion) if deletion.for_all => {
                 deletion.at != accepted_at || !message.reactions.is_empty()
@@ -310,7 +310,7 @@ impl State {
     fn undo(&mut self, change: &QueuedChange) -> Option<Undone> {
         let id = MessageId(change.mimi_id.0);
         let key = change.message.as_str();
-        let message = self.messages.get_mut(key)?;
+        let message = self.message_mut(key)?;
         let latest = message.aliases.last() == Some(&change.mimi_id);
         let (refused, reaction) = match &change.undo {
             Undo::Edit { edited_at } => {
@@ -343,8 +343,8 @@ impl State {
                     // (State::retract_message); give them back with it.
                     // An entry already on the list is not put there twice.
                     for pending in pending_attachments {
-                        if !self.pending_attachments.contains(pending) {
-                            self.pending_attachments.push(pending.clone());
+                        if !self.pending_attachments().contains(pending) {
+                            self.push_pending_attachment(pending.clone());
                         }
                     }
                 }
@@ -367,7 +367,7 @@ impl State {
                 (RefusedChange::Unreaction, text)
             }
         };
-        let message = self.messages.get(key)?;
+        let message = self.messages().get(key)?;
         // A change-refused notice has no expiry of its own, so a
         // disappearing message's text must not be quoted into it: the
         // quote would outlive the message. The empty body takes the

@@ -202,7 +202,7 @@ async fn open_bob(server: &Server, dir: &Path) -> (Store, Arc<FailingSaves>) {
 fn stored(store: &Store, text: &str) -> usize {
     store
         .state()
-        .messages
+        .messages()
         .values()
         .filter(|m| m.body == text)
         .count()
@@ -212,7 +212,7 @@ fn stored(store: &Store, text: &str) -> usize {
 fn texts(store: &Store) -> Vec<String> {
     let mut texts: Vec<String> = store
         .state()
-        .messages
+        .messages()
         .values()
         .map(|m| m.body.clone())
         .collect();

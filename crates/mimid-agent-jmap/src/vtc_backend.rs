@@ -138,7 +138,7 @@ impl AgentChat {
     /// not what identifies the room here.
     async fn call_room_key(&self, call: &VtcCall) -> Result<String, BackendSetError<MemoryError>> {
         let key = call.id.as_ref().to_owned();
-        if self.store().state().rooms.contains_key(&key) {
+        if self.store().state().rooms().contains_key(&key) {
             return Ok(key);
         }
         Err(refuse(
@@ -174,7 +174,7 @@ impl AgentChat {
     /// ([`crate::render::Render::new_call`]).
     pub(crate) fn call_in_room(&self, room_key: &str) -> Option<VtcCall> {
         let state = self.store().state();
-        let room = state.rooms.get(room_key)?;
+        let room = state.rooms().get(room_key)?;
         let render = crate::render::Render {
             state: &state,
             account: &self.account,
@@ -253,7 +253,7 @@ impl AgentChat {
             user: &self.user,
         };
         state
-            .rooms
+            .rooms()
             .values()
             .filter_map(|room| serde_json::from_value(render.new_call(room)?).ok())
             .collect()
@@ -268,7 +268,7 @@ impl AgentChat {
     /// (`crate::vtc_stream`'s pump asks it of a signal's room).
     pub(crate) fn call_of_room(&self, room_key: &str) -> Option<Id> {
         let state = self.store().state();
-        let room = state.rooms.get(room_key)?;
+        let room = state.rooms().get(room_key)?;
         crate::render::Render::is_call_room(room).then(|| Id::from(room_key))
     }
 
@@ -482,7 +482,7 @@ impl VtcBackend for AgentChat {
         // chat with them.
         let would_hold = {
             let state = self.store().state();
-            let Some(parent) = state.rooms.get(chat.as_ref()) else {
+            let Some(parent) = state.rooms().get(chat.as_ref()) else {
                 return Err(refuse(
                     SetErrorType::InvalidProperties,
                     "this chat is not a room this agent is in",

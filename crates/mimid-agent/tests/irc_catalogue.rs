@@ -387,7 +387,7 @@ async fn the_catalogue_on_irc_across_two_providers() {
     // and both members' clients see it from her.
     until_store("bob in alice's record of Openhouse", &alice.store, |s| {
         s.state()
-            .rooms
+            .rooms()
             .get(&open.key)
             .is_some_and(|r| r.participants.iter().any(|p| p.user == BOB_B))
     })
@@ -467,7 +467,7 @@ async fn the_catalogue_on_irc_across_two_providers() {
         .await;
     until_store("bob in Drop", &alice.store, |s| {
         s.state()
-            .rooms
+            .rooms()
             .get(&drop_in.key)
             .is_some_and(|r| r.participants.iter().any(|p| p.user == BOB_B))
     })
@@ -715,7 +715,7 @@ async fn the_catalogue_through_mimid_irc_out_of_process() {
     let mine = |store: &Store| {
         store
             .state()
-            .rooms
+            .rooms()
             .values()
             .find(|r| r.name.as_deref() == Some("mine"))
             .map(|r| (r.discoverable, r.open_join))
@@ -874,11 +874,11 @@ async fn refusals_are_answered_alike_in_and_out_of_process() {
     // Nothing was changed or joined on either path.
     {
         let state = bob.store.state();
-        let room = state.rooms.values().find(|r| r.uri == open.uri).unwrap();
+        let room = state.rooms().values().find(|r| r.uri == open.uri).unwrap();
         assert_ne!(room.subject.as_deref(), Some("mine now"));
         assert!(!room.discoverable, "still +s");
         assert!(
-            !state.rooms.values().any(|r| r.uri == shut.uri),
+            !state.rooms().values().any(|r| r.uri == shut.uri),
             "Shut was not joined"
         );
     }

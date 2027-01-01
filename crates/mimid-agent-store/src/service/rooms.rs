@@ -68,7 +68,7 @@ pub fn message_in_room(store: &crate::Store, room: &str, id: &str) -> Option<Key
     }
     let wanted = Octets::<32>::from_hex(&id.to_ascii_lowercase())?;
     state
-        .messages
+        .messages()
         .values()
         .find(|m| m.room == room && m.mimi_id.iter().chain(&m.aliases).any(|v| *v == wanted))
         .map(|m| m.key.clone())
@@ -96,7 +96,7 @@ pub(super) fn rooms<C: Caller + Send>(caller: &mut C) {
     let listed: Vec<(String, RoomStatus)> = caller
         .store()
         .state()
-        .rooms
+        .rooms()
         .values()
         .map(|room| (room.uri.clone(), room.status))
         .collect();
@@ -170,7 +170,7 @@ pub(super) async fn expire<C: Caller + Send>(caller: &mut C, name: &str, duratio
     let Some(duration) = duration else {
         let now = store
             .state()
-            .rooms
+            .rooms()
             .get(&key)
             .and_then(|r| r.message_expiry_seconds);
         caller.say(&match now {
@@ -396,7 +396,7 @@ pub(super) async fn edit<C: Caller + Send>(caller: &mut C, name: &str, id: &str,
     let room = shown(caller, &uri);
     let store = caller.store();
     let found = message_in_room(&store, &room_key, id)
-        .and_then(|key| store.state().messages.get(&key).cloned());
+        .and_then(|key| store.state().messages().get(&key).cloned());
     let Some(message) = found else {
         caller.say(&format!("{id} is no message of {room}"));
         return;
@@ -451,7 +451,7 @@ pub(super) fn link<C: Caller + Send>(caller: &mut C, name: &str, id: &str, index
     let nth = index.unwrap_or(1).max(1);
     let attachment = store
         .state()
-        .messages
+        .messages()
         .get(&key)
         .and_then(|m| m.attachments.get(nth - 1).cloned());
     let Some(attachment) = attachment else {

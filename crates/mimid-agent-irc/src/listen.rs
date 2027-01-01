@@ -246,7 +246,7 @@ pub(crate) fn note_changes(locks: &impl Locks, changes: &[Change]) {
     for change in changes {
         match change {
             Change::PersonAdded(key) | Change::PersonChanged(key) => {
-                if let Some(person) = state.people.get_mut(key) {
+                if let Some(person) = state.person_mut(key) {
                     names.note_person(person);
                 }
             }

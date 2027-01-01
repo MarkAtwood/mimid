@@ -312,7 +312,7 @@ async fn second_device(
 fn key_of(store: &Store, text: &str) -> Option<RecordKey> {
     store
         .state()
-        .messages
+        .messages()
         .values()
         .find(|m| m.body == text)
         .map(|m| m.key.clone())
@@ -839,12 +839,14 @@ async fn a_plain_message_under_a_shared_read_mark_is_read() {
         &server,
         "B stores the plain message read",
         &[&b],
-        async || key_of(&b, "plain").is_some_and(|key| b.state().messages[&key].read_at.is_some()),
+        async || {
+            key_of(&b, "plain").is_some_and(|key| b.state().messages()[&key].read_at.is_some())
+        },
     )
     .await;
     let key = key_of(&b, "plain").unwrap();
     let state = b.state();
-    let message = &state.messages[&key];
+    let message = &state.messages()[&key];
     assert_eq!(message.read_at, Some(123));
     assert_eq!(message.read_disposition.as_deref(), Some("displayed"));
     assert!(state.pending_receipts.is_empty(), "no duplicate receipt");

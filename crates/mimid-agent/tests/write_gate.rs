@@ -103,7 +103,7 @@ async fn users_writing_at_once_wait_at_the_gate_and_never_find_the_database_busy
     for store in [&daemon.alice, daemon.bob()] {
         let sent = store
             .state()
-            .messages
+            .messages()
             .values()
             .filter(|m| m.body.starts_with("gated "))
             .count();

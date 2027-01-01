@@ -185,7 +185,7 @@ async fn alice_with_bob(server: &Server, dir: &Path, bob: &Store) -> (Agent, Str
 /// The key of the message bob stored with `text`, if he has.
 fn message_of(bob: &Store, text: &str) -> Option<Key> {
     bob.state()
-        .messages
+        .messages()
         .iter()
         .find(|(_, m)| m.body == text)
         .map(|(key, _)| key.clone())
@@ -228,7 +228,7 @@ async fn pending_entry(bob: &Store, uri: &str, message: &Key, content: &[u8]) ->
 /// fetch that failed in a way that may pass would have left.
 async fn pending_for(bob: &Store, uri: &str, message: &Key, content: &[u8]) {
     let entry = pending_entry(bob, uri, message, content).await;
-    bob.state().pending_attachments.push(entry);
+    bob.state().push_pending_attachment(entry);
 }
 
 /// Sends a MIMI message with the text `text` and one external part, with
@@ -349,7 +349,7 @@ async fn a_send_completes_while_a_retry_fetch_is_held() {
         .unwrap();
     assert_eq!(report.attachments_retried, 1, "{:?}", report.problems);
     assert_eq!(bob.pending_attachments(), 0);
-    assert_eq!(bob.state().messages[&message].attachments.len(), 1);
+    assert_eq!(bob.state().messages()[&message].attachments.len(), 1);
 }
 
 /// A file of `content`.
@@ -425,7 +425,7 @@ async fn a_send_completes_while_a_received_attachment_fetch_is_held() {
         .unwrap();
     assert!(report.problems.is_empty(), "{:?}", report.problems);
     let message = message_of(&bob, "with a file").expect("the message");
-    assert_eq!(bob.state().messages[&message].attachments.len(), 1);
+    assert_eq!(bob.state().messages()[&message].attachments.len(), 1);
     assert_eq!(bob.pending_attachments(), 0);
 }
 
@@ -502,7 +502,7 @@ async fn a_message_sent_and_deleted_while_a_fetch_is_held_stays_deleted() {
     }
     assert!(
         !bob.state()
-            .tombstones
+            .tombstones()
             .iter()
             .any(|t| matches!(t, Tombstone::Message { .. })),
         "the tombstone outlived the round that acknowledged the copy"
@@ -533,7 +533,7 @@ impl Frontend for Seen {
                 Change::MessageAdded(key) => {
                     let blobs: Vec<String> = store
                         .state()
-                        .messages
+                        .messages()
                         .get(key)
                         .map(|m| m.attachments.iter().map(|a| a.blob_id.clone()).collect())
                         .unwrap_or_default();
@@ -637,7 +637,7 @@ async fn a_crash_between_the_phases_redelivers_without_a_second_blob() {
     bob.sync().await.unwrap();
     let stored: Vec<usize> = bob
         .state()
-        .messages
+        .messages()
         .values()
         .filter(|m| m.body == "crash")
         .map(|m| m.attachments.len())
@@ -679,7 +679,7 @@ async fn a_blob_fetched_and_not_yet_saved_outlives_a_deleted_chat_that_held_it()
         .await
         .unwrap();
     let first_copy = sync_until_stored(&server, &bob, "first copy").await;
-    let shared = bob.state().messages[&first_copy].attachments[0]
+    let shared = bob.state().messages()[&first_copy].attachments[0]
         .blob_id
         .clone();
 
@@ -729,7 +729,7 @@ async fn a_blob_fetched_and_not_yet_saved_outlives_a_deleted_chat_that_held_it()
         .unwrap();
     assert!(report.problems.is_empty(), "{:?}", report.problems);
     let message = message_of(&bob, "second copy").expect("the message");
-    let attachments = bob.state().messages[&message].attachments.clone();
+    let attachments = bob.state().messages()[&message].attachments.clone();
     assert_eq!(attachments.len(), 2);
     for attachment in &attachments {
         assert!(
@@ -871,8 +871,8 @@ async fn a_sync_dropped_in_a_retry_still_publishes_what_it_fetched() {
     syncing.abort();
     assert!(syncing.await.unwrap_err().is_cancelled());
     drop(second);
-    assert_eq!(bob.state().messages[&one].attachments.len(), 1);
-    assert!(bob.state().messages[&two].attachments.is_empty());
+    assert_eq!(bob.state().messages()[&one].attachments.len(), 1);
+    assert!(bob.state().messages()[&two].attachments.is_empty());
 
     bob.sync().await.unwrap();
     assert!(
@@ -918,7 +918,7 @@ async fn a_message_retracted_while_a_retry_fetch_is_held_stays_without_the_file(
         .unwrap()
         .unwrap();
     assert_eq!(report.attachments_retried, 0, "{:?}", report.problems);
-    let message = bob.state().messages[&mine.key].clone();
+    let message = bob.state().messages()[&mine.key].clone();
     assert!(message.deleted.is_some_and(|d| d.for_all), "{message:?}");
     assert!(message.attachments.is_empty(), "{:?}", message.attachments);
     assert_eq!(bob.pending_attachments(), 0);
@@ -954,7 +954,7 @@ async fn an_undone_queued_retraction_restores_the_pending_attachment_it_took() {
         0,
         "the retraction took the entry"
     );
-    assert!(bob.state().messages[&mine.key].deleted.is_some());
+    assert!(bob.state().messages()[&mine.key].deleted.is_some());
 
     advance_epoch(&server, &mut alice, &uri, &bob).await;
 
@@ -968,11 +968,11 @@ async fn an_undone_queued_retraction_restores_the_pending_attachment_it_took() {
         .expect("the undo to restore the entry and the retry to claim it");
     {
         let state = bob.state();
-        let message = &state.messages[&mine.key];
+        let message = &state.messages()[&mine.key];
         assert_eq!(message.body, "mine", "{message:#?}");
         assert_eq!(message.deleted, None, "{message:#?}");
         assert!(message.attachments.is_empty(), "{message:#?}");
-        assert_eq!(state.pending_attachments.len(), 1, "the entry is back");
+        assert_eq!(state.pending_attachments().len(), 1, "the entry is back");
     }
     held.release();
     let report = tokio::time::timeout(HANG_BOUND, syncing)
@@ -981,7 +981,7 @@ async fn an_undone_queued_retraction_restores_the_pending_attachment_it_took() {
         .unwrap()
         .unwrap();
     assert_eq!(report.attachments_retried, 1, "{:?}", report.problems);
-    let message = bob.state().messages[&mine.key].clone();
+    let message = bob.state().messages()[&mine.key].clone();
     assert_eq!(message.body, "mine", "{message:#?}");
     assert_eq!(message.deleted, None, "{message:#?}");
     assert_eq!(message.attachments.len(), 1, "{message:#?}");
@@ -994,7 +994,7 @@ async fn an_undone_queued_retraction_restores_the_pending_attachment_it_took() {
     assert!(again.is_ok(), "the attachment was fetched again");
     again.unwrap().unwrap();
     drop(held);
-    assert_eq!(bob.state().messages[&mine.key].attachments.len(), 1);
+    assert_eq!(bob.state().messages()[&mine.key].attachments.len(), 1);
 }
 
 /// Bead mimid-hehk.336: an attachment already fetched before the
@@ -1024,7 +1024,7 @@ async fn an_undone_queued_retraction_does_not_fetch_an_attachment_again() {
     bob.provider().fail_next_request(OpKind::Send);
     let (_, outcome) = bob.retract(&mine.key).await.unwrap();
     assert_eq!(outcome, ActionOutcome::Queued);
-    assert!(bob.state().messages[&mine.key].attachments.is_empty());
+    assert!(bob.state().messages()[&mine.key].attachments.is_empty());
     advance_epoch(&server, &mut alice, &uri, &bob).await;
 
     let held = bob.provider().hold_next(OpKind::FetchAsset);
@@ -1033,7 +1033,7 @@ async fn an_undone_queued_retraction_does_not_fetch_an_attachment_again() {
     synced.unwrap().unwrap();
     drop(held);
 
-    let message = bob.state().messages[&mine.key].clone();
+    let message = bob.state().messages()[&mine.key].clone();
     assert_eq!(message.body, "mine", "{message:#?}");
     assert_eq!(message.deleted, None, "{message:#?}");
     assert_eq!(message.attachments.len(), 1, "{message:#?}");
@@ -1077,7 +1077,7 @@ async fn received_attachments_carry_their_av_hints() {
     let message = sync_until_stored(&server, &bob, "a video").await;
     let hints = {
         let state = bob.state();
-        let attachment = &state.messages[&message].attachments[0];
+        let attachment = &state.messages()[&message].attachments[0];
         (
             attachment.width,
             attachment.height,
@@ -1123,7 +1123,7 @@ async fn received_attachments_carry_their_av_hints() {
     let message = sync_until_stored(&server, &bob, "bad av").await;
     let hints = {
         let state = bob.state();
-        let attachment = &state.messages[&message].attachments[0];
+        let attachment = &state.messages()[&message].attachments[0];
         (
             attachment.width,
             attachment.height,
@@ -1150,13 +1150,13 @@ async fn a_retried_attachment_keeps_its_av_hints() {
     entry.height = Some(480);
     entry.duration = Some(9450);
     entry.alt = Some("laughter".to_owned());
-    bob.state().pending_attachments.push(entry);
+    bob.state().push_pending_attachment(entry);
 
     let report = bob.sync().await.unwrap();
     assert_eq!(report.attachments_retried, 1, "{:?}", report.problems);
     assert_eq!(bob.pending_attachments(), 0);
     let state = bob.state();
-    let attachment = &state.messages[&message].attachments[0];
+    let attachment = &state.messages()[&message].attachments[0];
     assert_eq!(
         (
             attachment.width,

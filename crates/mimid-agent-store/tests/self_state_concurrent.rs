@@ -201,7 +201,7 @@ fn quiet(store: &Store) -> bool {
 fn person(store: &Store, user: &str) -> Option<(String, Option<String>, bool)> {
     store
         .state()
-        .people
+        .people()
         .values()
         .find(|p| p.user == user)
         .map(|p| (p.key.clone(), p.display_name.clone(), p.blocked))
@@ -219,7 +219,7 @@ fn register(store: &Store, key: &Key) -> Option<(Version, Op)> {
 fn names_replaced(store: &Store) -> Vec<(String, String)> {
     store
         .state()
-        .messages
+        .messages()
         .values()
         .filter_map(|m| match &m.notice {
             Some(NoticeKind::NameReplaced { replaced, by, .. }) => {

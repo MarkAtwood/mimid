@@ -298,7 +298,7 @@ async fn two_users_writing_at_once_do_not_fail_for_a_busy_database() {
     for store in [&daemon.alice, daemon.bob()] {
         let sent = store
             .state()
-            .messages
+            .messages()
             .values()
             .filter(|m| m.body.starts_with("busy "))
             .count();

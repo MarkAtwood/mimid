@@ -221,7 +221,7 @@ fn leaves(store: &Store, room: &str) -> usize {
 fn notices(store: &Store, want: fn(&NoticeKind) -> bool) -> Vec<(NoticeKind, String)> {
     let state = store.state();
     state
-        .messages
+        .messages()
         .values()
         .filter_map(|m| {
             let kind = m.notice.as_ref().filter(|k| want(k))?;
@@ -469,7 +469,7 @@ async fn did_webvh_a_basic_leaf_in_the_self_room_pauses_sending() {
         let state = s.state();
         state
             .person_of_user(DAVE)
-            .and_then(|key| state.people.get(key))
+            .and_then(|key| state.people().get(key))
             .is_some_and(|person| person.blocked)
     })
     .await;

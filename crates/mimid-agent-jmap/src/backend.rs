@@ -362,7 +362,7 @@ impl AgentChat {
     pub fn room_of_chat(&self, chat: &Id) -> Option<String> {
         self.store
             .state()
-            .rooms
+            .rooms()
             .get(chat.as_ref())
             .map(|room| room.uri.clone())
     }
@@ -375,7 +375,7 @@ impl AgentChat {
     pub(crate) fn invite_of_chat(&self, chat: &Id) -> Option<u64> {
         let number = mimid_agent_store::record::invite_number(chat.as_ref())?;
         let state = self.store.state();
-        (!state.rooms.contains_key(chat.as_ref())
+        (!state.rooms().contains_key(chat.as_ref())
             && state.invites.iter().any(|i| i.number == number))
         .then_some(number)
     }
@@ -799,7 +799,7 @@ impl AgentChat {
         options.body_type = crate::edits::store_body_type(&message.body_type);
         if let Some(target) = &message.reply_to {
             // §Message `replyTo`: it must name a Message of the same Chat.
-            if !self.store.state().messages.contains_key(target.as_ref()) {
+            if !self.store.state().messages().contains_key(target.as_ref()) {
                 return Err(action_failure(ActionError::NotReferable(key(target))));
             }
             options.in_reply_to = Some(key(target));
@@ -934,7 +934,7 @@ impl AgentChat {
         let direct = self
             .store
             .state()
-            .rooms
+            .rooms()
             .get(id.as_ref())
             .is_some_and(|room| room.direct && room.status == RoomStatus::Active);
         if !direct && self.room_of_chat(id).is_some() {
@@ -1210,7 +1210,7 @@ impl AgentChat {
         let user = self
             .store
             .state()
-            .people
+            .people()
             .get(id.as_ref())
             .map(|p| p.user.clone());
         let refusals = match user {

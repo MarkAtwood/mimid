@@ -169,7 +169,7 @@ impl Store {
                     state.message_of_ref(&room, &reference).cloned()
                 })
                 .filter(|key| {
-                    state.messages.get(key).is_some_and(|message| {
+                    state.messages().get(key).is_some_and(|message| {
                         matches!(&message.sender, Sender::User(sender) if *sender != self.user)
                             && message.read_at.is_none()
                     })
@@ -203,7 +203,7 @@ impl Store {
         let Some(room) = state.room_of_uri(&received.room).cloned() else {
             return;
         };
-        let shares_read_state = state.rooms.get(&room).is_none_or(receipt_sharing);
+        let shares_read_state = state.rooms().get(&room).is_none_or(receipt_sharing);
         let mut reporter: Option<crate::record::Key> = None;
         let mut changed = Vec::new();
         for entry in &statuses.statuses {
@@ -225,7 +225,7 @@ impl Store {
                 // wg bead mimid-1wgh.44.33).
                 continue;
             };
-            let sender_is_owner = state.messages.get(&key).is_some_and(
+            let sender_is_owner = state.messages().get(&key).is_some_and(
                 |message| matches!(&message.sender, Sender::User(sender) if *sender == self.user),
             );
             if !sender_is_owner {
@@ -239,7 +239,7 @@ impl Store {
                     key
                 }
             };
-            let Some(message) = state.messages.get_mut(&key) else {
+            let Some(message) = state.message_mut(&key) else {
                 continue;
             };
             // An unread with no earlier receipt has nothing to clear
@@ -290,7 +290,7 @@ impl Store {
     /// `state` is the store's state with the message in it, and the
     /// message's first read has just been recorded.
     pub(crate) fn enqueue_read_receipt(&self, state: &mut State, message_key: &str) -> bool {
-        let Some(message) = state.messages.get(message_key) else {
+        let Some(message) = state.messages().get(message_key) else {
             return false;
         };
         if !matches!(&message.sender, Sender::User(sender) if *sender != self.user) {
@@ -300,7 +300,7 @@ impl Store {
             return false;
         };
         let room_key = message.room.clone();
-        let Some(room) = state.rooms.get(&room_key) else {
+        let Some(room) = state.rooms().get(&room_key) else {
             return false;
         };
         if !receipt_sharing(room) {
@@ -363,7 +363,7 @@ impl Store {
             };
             if self
                 .state()
-                .rooms
+                .rooms()
                 .get(&room_key)
                 .is_none_or(|room| !receipt_sharing(room))
             {

@@ -443,7 +443,7 @@ impl Store {
         // that, hand the agent a lookup into the records instead.
         agent.set_contacts(
             self.state()
-                .people
+                .people()
                 .values()
                 .filter(|person| !person.blocked)
                 .map(|person| person.user.clone()),
@@ -888,7 +888,7 @@ impl Store {
             let Some(key) = state.room_of_uri(&uri).cloned() else {
                 continue;
             };
-            let Some(room) = state.rooms.get_mut(&key) else {
+            let Some(room) = state.room_mut(&key) else {
                 continue;
             };
             // A record written before role capabilities were kept has
@@ -929,7 +929,7 @@ impl Store {
             ) else {
                 continue;
             };
-            let Some(record) = state.rooms.get_mut(&key) else {
+            let Some(record) = state.room_mut(&key) else {
                 continue;
             };
             if (record.discoverable, record.open_join) != (discoverable, open_join) {
@@ -998,7 +998,7 @@ impl Store {
             if room.status == RoomStatus::Active {
                 let inactive = self
                     .state()
-                    .rooms
+                    .rooms()
                     .get(&key)
                     .is_some_and(|record| record.status != Status::Active);
                 if inactive {
@@ -1009,7 +1009,7 @@ impl Store {
                 // or a lost answer) while Store::leave returned an error
                 // (docs/design/agent-frontends.md §7.19).
                 let mut state = self.state();
-                if let Some(record) = state.rooms.get_mut(&key)
+                if let Some(record) = state.room_mut(&key)
                     && record.status == Status::Active
                 {
                     record.status = Status::Leaving;
@@ -1038,7 +1038,7 @@ impl Store {
                 self.person_for(&mut state, user, changes);
             }
         }
-        if let Some(room) = state.rooms.get_mut(key) {
+        if let Some(room) = state.room_mut(key) {
             room.status = Status::Active;
             roles.apply(room, &participants);
             room.name = name;
@@ -1293,7 +1293,7 @@ impl Store {
                     .message_of_ref(&room, &message_ref(&message_id))
                     .cloned();
                 if let Some(key) = key
-                    && let Some(record) = state.messages.get_mut(&key)
+                    && let Some(record) = state.message_mut(&key)
                     && record.delivery == Delivery::Pending
                     && record.mimi_id == Some(Octets(message_id.0))
                 {
@@ -1324,7 +1324,7 @@ impl Store {
                 let Some(key) = state.room_of_uri(&room).cloned() else {
                     return;
                 };
-                if let Some(record) = state.rooms.get_mut(&key) {
+                if let Some(record) = state.room_mut(&key) {
                     record.status = Status::Left;
                     record.participants.retain(|p| p.user != self.user);
                 }
@@ -1346,7 +1346,7 @@ impl Store {
                     return;
                 };
                 let mut state = self.state();
-                if let Some(record) = state.rooms.get_mut(&key) {
+                if let Some(record) = state.room_mut(&key) {
                     record.discoverable = discoverable;
                     record.open_join = open_join;
                     record.access_set = Some(SubjectSet {
@@ -1377,7 +1377,7 @@ impl Store {
     /// `senderMsgId` its recipients derive, under the same key (bead
     /// mimid-7n7n.19). Whether it changed the record.
     fn settle(&self, state: &mut State, key: &str, received: &ReceivedMessage) -> bool {
-        let Some(record) = state.messages.get_mut(key) else {
+        let Some(record) = state.message_mut(key) else {
             return false;
         };
         if record.delivery == Delivery::Delivered
@@ -1418,7 +1418,7 @@ impl Store {
                 self.person_for(&mut state, user, changes);
             }
         }
-        if let Some(room) = state.rooms.get_mut(&key) {
+        if let Some(room) = state.room_mut(&key) {
             roles.apply(room, participants);
         }
         changes.push(Change::RoomChanged(key));
@@ -1444,7 +1444,7 @@ impl Store {
             return;
         };
         let mut state = self.state();
-        let Some(room) = state.rooms.get_mut(&key) else {
+        let Some(room) = state.room_mut(&key) else {
             return;
         };
         if room.name == name && room.subject == subject {
@@ -1494,7 +1494,7 @@ impl Store {
         } else {
             let person = self.person_for(&mut state, user, changes);
             state
-                .people
+                .people()
                 .get(&person)
                 .and_then(|p| p.display_name.clone())
                 .filter(|name| !name.trim().is_empty())
@@ -1612,7 +1612,7 @@ impl Store {
         for (user, mut dids) in seen {
             dids.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
             let key = self.person_for(&mut state, &user, changes);
-            let Some(person) = state.people.get_mut(&key) else {
+            let Some(person) = state.person_mut(&key) else {
                 continue;
             };
             let current = person.did.clone();
@@ -1704,9 +1704,9 @@ impl Store {
         }
         {
             let mut state = self.state();
-            let keys: Vec<Key> = state.people.keys().cloned().collect();
+            let keys: Vec<Key> = state.people().keys().cloned().collect();
             for key in keys {
-                let Some(person) = state.people.get_mut(&key) else {
+                let Some(person) = state.person_mut(&key) else {
                     continue;
                 };
                 let wanted = counted
@@ -1806,7 +1806,7 @@ impl Store {
         let fresh: Vec<Key> = {
             let state = self.state();
             seen.iter()
-                .filter(|(key, s)| state.clients.get(*key).is_none_or(|c| c.user != s.user))
+                .filter(|(key, s)| state.clients().get(*key).is_none_or(|c| c.user != s.user))
                 .map(|(key, _)| key.clone())
                 .collect()
         };
@@ -1829,10 +1829,11 @@ impl Store {
         {
             let mut state = self.state();
             // Whose devices the store knew before this pass.
-            let known: BTreeSet<String> = state.clients.values().map(|c| c.user.clone()).collect();
+            let known: BTreeSet<String> =
+                state.clients().values().map(|c| c.user.clone()).collect();
             for (key, s) in seen {
                 let Some(fingerprint) = fingerprints.get(&key) else {
-                    let Some(record) = state.clients.get_mut(&key) else {
+                    let Some(record) = state.client_mut(&key) else {
                         continue;
                     };
                     record.last_seen = now;
@@ -1860,22 +1861,19 @@ impl Store {
                         own,
                     }));
                 }
-                let added = !state.clients.contains_key(&key);
-                state.clients.insert(
-                    key.clone(),
-                    Client {
-                        key: key.clone(),
-                        user: s.user,
-                        signature_key: crate::blobs::hex(&s.signature_key),
-                        fingerprint: fingerprint.clone(),
-                        binding: s.binding,
-                        first_seen: now,
-                        last_seen: now,
-                        verified_at: None,
-                        left_at: None,
-                        ext: BTreeMap::new(),
-                    },
-                );
+                let added = !state.clients().contains_key(&key);
+                state.insert_client(Client {
+                    key: key.clone(),
+                    user: s.user,
+                    signature_key: crate::blobs::hex(&s.signature_key),
+                    fingerprint: fingerprint.clone(),
+                    binding: s.binding,
+                    first_seen: now,
+                    last_seen: now,
+                    verified_at: None,
+                    left_at: None,
+                    ext: BTreeMap::new(),
+                });
                 changes.push(if added {
                     Change::ClientAdded(key)
                 } else {
@@ -1885,12 +1883,12 @@ impl Store {
             // A key no room's leaves hold now has left every room this
             // device is in (bead mimid-7n7n.10.9): kept, as every Client
             // is, but no longer one of its person's devices now.
-            for (key, record) in &mut state.clients {
+            state.each_client_mut(|key, record| {
                 if record.left_at.is_none() && !current.contains(key) {
                     record.left_at = Some(now);
                     changes.push(Change::ClientChanged(key.clone()));
                 }
-            }
+            });
         }
         for notice in due {
             let reference = new_device_notice_ref(&notice.user, &notice.client);
@@ -2204,7 +2202,7 @@ impl Store {
         });
         let expiring = !expiry.is_none()
             || state
-                .rooms
+                .rooms()
                 .get(&room)
                 .is_some_and(|r| r.message_expiry_seconds.is_some());
         let key = self.mint();
@@ -2331,7 +2329,7 @@ impl Store {
         // peers have it; if the hub takes it, the reaction goes then
         // (crate::queued).
         if state
-            .messages
+            .messages()
             .get(&target)
             .is_some_and(|m| m.deleted.is_some_and(|d| d.for_all))
             && !state.retraction_queued(&target)
@@ -2360,9 +2358,9 @@ impl Store {
             )
         };
         let mut added = false;
-        let caps = reaction_caps(state.rooms.get(room));
+        let caps = reaction_caps(state.rooms().get(room));
         for (n, reaction) in reactions.into_iter().enumerate() {
-            let (held, from_sender) = state.messages.get(&target).map_or((0, 0), |m| {
+            let (held, from_sender) = state.messages().get(&target).map_or((0, 0), |m| {
                 (
                     m.reactions.len(),
                     m.reactions
@@ -2432,7 +2430,7 @@ impl Store {
         }
         let reference = message_ref(replaces);
         let mut state = self.state();
-        let sender = state.messages.get(target).and_then(|m| {
+        let sender = state.messages().get(target).and_then(|m| {
             m.reactions
                 .iter()
                 .find(|r| crate::convert::message_ref(&MessageId(r.mimi_id.0)) == reference)
@@ -2605,10 +2603,10 @@ fn keep_for_retry(
 fn admit_pending(state: &mut State, entry: crate::retry::PendingAttachment) -> bool {
     let rooms = state.joined_room_uris().len().max(1);
     let cap = crate::retry::max_pending(rooms);
-    while state.pending_attachments.len() >= cap {
+    while state.pending_attachments().len() >= cap {
         let counts: BTreeMap<&str, usize> =
             state
-                .pending_attachments
+                .pending_attachments()
                 .iter()
                 .fold(BTreeMap::new(), |mut counts, pending| {
                     *counts.entry(pending.room.as_str()).or_insert(0) += 1;
@@ -2618,7 +2616,7 @@ fn admit_pending(state: &mut State, entry: crate::retry::PendingAttachment) -> b
             break;
         };
         let target_is_most = counts.get(entry.room.as_str()).copied() == Some(most);
-        if target_is_most && state.pending_attachments.len() <= cap {
+        if target_is_most && state.pending_attachments().len() <= cap {
             return false;
         }
         let victim = if target_is_most {
@@ -2633,15 +2631,15 @@ fn admit_pending(state: &mut State, entry: crate::retry::PendingAttachment) -> b
         // The newest entry is the last one added, so the oldest retry
         // progress of that room is the last to go.
         let Some(index) = state
-            .pending_attachments
+            .pending_attachments()
             .iter()
             .rposition(|pending| pending.room == victim)
         else {
             break;
         };
-        state.pending_attachments.remove(index);
+        state.remove_pending_attachment(index);
     }
-    state.pending_attachments.push(entry);
+    state.push_pending_attachment(entry);
     true
 }
 
@@ -2806,7 +2804,7 @@ mod tests {
             report,
         );
         state
-            .pending_attachments
+            .pending_attachments()
             .iter()
             .any(|pending| pending.message == message)
     }
@@ -2830,7 +2828,7 @@ mod tests {
                 &mut report
             ));
         }
-        assert_eq!(state.pending_attachments.len(), 256);
+        assert_eq!(state.pending_attachments().len(), 256);
         assert!(report.problems.is_empty(), "{:?}", report.problems);
 
         assert!(fails(
@@ -2841,24 +2839,27 @@ mod tests {
         ));
         let in_room = |state: &State, room: &str| {
             state
-                .pending_attachments
+                .pending_attachments()
                 .iter()
                 .filter(|p| p.room == room)
                 .count()
         };
         assert_eq!(in_room(&state, "mimi://a.example/r/one"), 255);
         assert_eq!(in_room(&state, "mimi://a.example/r/two"), 1);
-        assert_eq!(state.pending_attachments.len(), 256);
+        assert_eq!(state.pending_attachments().len(), 256);
         // The newest of the largest room went, not the new room's.
         assert!(
             !state
-                .pending_attachments
+                .pending_attachments()
                 .iter()
                 .any(|p| p.message == "A255"),
             "the newest entry of room one is dropped"
         );
         assert!(
-            state.pending_attachments.iter().any(|p| p.message == "B0"),
+            state
+                .pending_attachments()
+                .iter()
+                .any(|p| p.message == "B0"),
             "the other room's fetch is kept"
         );
         assert!(report.problems.is_empty(), "{:?}", report.problems);
@@ -2873,7 +2874,7 @@ mod tests {
                 &mut report,
             );
         }
-        assert_eq!(state.pending_attachments.len(), 256);
+        assert_eq!(state.pending_attachments().len(), 256);
         assert_eq!(in_room(&state, "mimi://a.example/r/one"), 128);
         assert_eq!(in_room(&state, "mimi://a.example/r/two"), 128);
     }
@@ -2895,7 +2896,7 @@ mod tests {
             ));
         }
         let before: Vec<String> = state
-            .pending_attachments
+            .pending_attachments()
             .iter()
             .map(|p| p.message.clone())
             .collect();
@@ -2906,12 +2907,12 @@ mod tests {
             &mut report
         ));
         let after: Vec<String> = state
-            .pending_attachments
+            .pending_attachments()
             .iter()
             .map(|p| p.message.clone())
             .collect();
         assert_eq!(after, before, "no waiting entry was dropped");
-        assert_eq!(state.pending_attachments.len(), crate::retry::MAX_PENDING);
+        assert_eq!(state.pending_attachments().len(), crate::retry::MAX_PENDING);
         assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
     }
 

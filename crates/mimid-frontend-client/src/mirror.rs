@@ -315,16 +315,10 @@ pub(crate) fn put(state: &mut State, record: Typed) {
         Typed::Room(room) => state.insert_room(room),
         Typed::SystemChat(chat) => state.system_chat = Some(chat),
         Typed::Person(person) => state.insert_person(person),
-        Typed::Client(client) => {
-            state.clients.insert(client.key.clone(), client);
-        }
+        Typed::Client(client) => state.insert_client(client),
         Typed::Message(message) => state.insert_message(*message),
-        Typed::Ban(ban) => {
-            state.bans.insert(ban.key.clone(), ban);
-        }
-        Typed::ReadPosition(position) => {
-            state.read_positions.insert(position.key.clone(), position);
-        }
+        Typed::Ban(ban) => state.insert_ban(ban),
+        Typed::ReadPosition(position) => state.insert_read_position(position),
         Typed::Invite(invite) => put_invite(state, invite),
         Typed::Catalogue(record) => put_catalogue(state, record),
     }
@@ -353,13 +347,13 @@ fn put_catalogue(state: &mut State, record: CatalogueRecord) {
 /// change still on its way.
 pub(crate) fn adopt(state: &mut State, deletions: &Deletions, at: AdoptAt, record: Typed) {
     let there = match &record {
-        Typed::Room(r) => state.rooms.contains_key(&r.key),
+        Typed::Room(r) => state.rooms().contains_key(&r.key),
         Typed::SystemChat(_) => state.system_chat.is_some(),
-        Typed::Person(p) => state.people.contains_key(&p.key),
-        Typed::Client(c) => state.clients.contains_key(&c.key),
-        Typed::Message(m) => state.messages.contains_key(&m.key),
-        Typed::Ban(b) => state.bans.contains_key(&b.key),
-        Typed::ReadPosition(r) => state.read_positions.contains_key(&r.key),
+        Typed::Person(p) => state.people().contains_key(&p.key),
+        Typed::Client(c) => state.clients().contains_key(&c.key),
+        Typed::Message(m) => state.messages().contains_key(&m.key),
+        Typed::Ban(b) => state.bans().contains_key(&b.key),
+        Typed::ReadPosition(r) => state.read_positions().contains_key(&r.key),
         Typed::Invite(i) => state.invites.iter().any(|x| x.number == i.number),
         Typed::Catalogue(c) => state.catalogue.record(&c.room.uri).is_some(),
     };
@@ -503,25 +497,25 @@ fn record_type_of(change: &Change) -> Option<RecordType> {
 /// the indexes need rebuilding for it.
 fn remove(state: &mut State, record_type: RecordType, key: &str) -> bool {
     match record_type {
-        RecordType::Room => state.rooms.remove(key).is_some(),
+        RecordType::Room => state.take_room(key).is_some(),
         RecordType::SystemChat => {
             if state.system_chat.as_ref().is_some_and(|c| c.key == key) {
                 state.system_chat = None;
             }
             false
         }
-        RecordType::Person => state.people.remove(key).is_some(),
+        RecordType::Person => state.take_person(key).is_some(),
         RecordType::Client => {
-            state.clients.remove(key);
+            state.remove_client(key);
             false
         }
-        RecordType::Message => state.messages.remove(key).is_some(),
+        RecordType::Message => state.take_message(key).is_some(),
         RecordType::Ban => {
-            state.bans.remove(key);
+            state.remove_ban(key);
             false
         }
         RecordType::ReadPosition => {
-            state.read_positions.remove(key);
+            state.remove_read_position(key);
             false
         }
         RecordType::Invite => {
@@ -715,14 +709,14 @@ fn apply_record(state: &mut State, changed: &Changed, removed: &mut Removals) ->
             for ban in bans {
                 removed.key(RecordType::Ban, ban);
             }
-            state.rooms.remove(key);
+            state.take_room(key);
             for message in messages {
-                state.messages.remove(message);
+                state.take_message(message);
             }
             for ban in bans {
-                state.bans.remove(ban);
+                state.remove_ban(ban);
             }
-            state.read_positions.retain(|_, r| &r.room != key);
+            state.retain_read_positions(|_, r| &r.room != key);
             true
         }
         Change::SystemChatForgotten { key, messages, .. } => {
@@ -736,9 +730,9 @@ fn apply_record(state: &mut State, changed: &Changed, removed: &mut Removals) ->
             }
             remove(state, RecordType::SystemChat, key);
             for message in messages {
-                state.messages.remove(message);
+                state.take_message(message);
             }
-            state.read_positions.retain(|_, r| &r.room != key);
+            state.retain_read_positions(|_, r| &r.room != key);
             true
         }
         _ => false,
@@ -1191,7 +1185,7 @@ mod tests {
             &mut stubs,
             &changed(moved(), Some(position_image()), None),
         );
-        assert!(state.read_positions.contains_key("RP1"));
+        assert!(state.read_positions().contains_key("RP1"));
 
         let too_large = stub(RecordType::ReadPosition, "RP1", Some("R1"));
         assert!(!apply(
@@ -1199,7 +1193,7 @@ mod tests {
             &mut stubs,
             &changed(moved(), None, Some(too_large))
         ));
-        assert!(state.read_positions.contains_key("RP1"), "as it was");
+        assert!(state.read_positions().contains_key("RP1"), "as it was");
         assert_eq!(
             stubs.get(&(RecordType::ReadPosition, "RP1".to_owned())),
             Some(&TooLarge::new(5_000_000, Some("R1".to_owned())))
@@ -1234,7 +1228,7 @@ mod tests {
             &changed(forgotten, None, None)
         ));
         assert!(stubs.is_empty(), "every stub of the room: {stubs:?}");
-        assert!(state.read_positions.is_empty());
+        assert!(state.read_positions().is_empty());
     }
 
     /// A `Load`'s stubs are kept apart, its records typed into the state.
@@ -1250,8 +1244,8 @@ mod tests {
         ];
         let (state, stubs, unreadable, _) = load("mimi://a/u/a", &entries);
         assert_eq!(unreadable, 0);
-        assert!(state.read_positions.contains_key("RP1"));
-        assert!(state.messages.is_empty());
+        assert!(state.read_positions().contains_key("RP1"));
+        assert!(state.messages().is_empty());
         assert_eq!(
             stubs.get(&(RecordType::Message, "M1".to_owned())),
             Some(&TooLarge::new(5_000_000, Some("R1".to_owned())))
@@ -1278,7 +1272,7 @@ mod tests {
             unreadable(RecordType::Message),
         ];
         let (state, _, unread, keys) = load("mimi://a/u/a", &entries);
-        assert!(state.people.is_empty() && state.rooms.is_empty());
+        assert!(state.people().is_empty() && state.rooms().is_empty());
         assert_eq!(unread, 1);
         assert_eq!(keys.people, ["P1".to_owned()].into());
         assert_eq!(keys.rooms, ["R1".to_owned()].into());

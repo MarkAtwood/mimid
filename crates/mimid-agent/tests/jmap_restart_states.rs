@@ -79,7 +79,7 @@ async fn query_state(client: &Client, chat: &str) -> Value {
 fn from_alice(store: &mimid_agent_store::Store, n: usize) -> bool {
     store
         .state()
-        .messages
+        .messages()
         .values()
         .filter(|m| m.sender == mimid_agent_store::record::Sender::User(ALICE.to_owned()))
         .count()
@@ -168,7 +168,7 @@ async fn states_from_before_a_restart_are_not_taken_for_the_new_run() {
     let after = bob
         .store
         .state()
-        .messages
+        .messages()
         .values()
         .find(|m| m.body == AFTER)
         .unwrap()

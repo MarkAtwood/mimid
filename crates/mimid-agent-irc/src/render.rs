@@ -505,7 +505,7 @@ impl Session {
             .shared
             .store
             .state()
-            .rooms
+            .rooms()
             .values()
             .filter(|r| r.status == RoomStatus::Active)
             .map(|r| r.key.clone())
@@ -557,7 +557,7 @@ impl Session {
                     .shared
                     .store
                     .state()
-                    .people
+                    .people()
                     .get(key)
                     .map(|person| person.user.clone());
                 if let Some(uri) = uri {
@@ -666,7 +666,7 @@ impl Session {
     fn answer_accepted_query(&mut self, key: &str) {
         let (uri, peer) = {
             let state = self.shared.store.state();
-            let Some(room) = state.rooms.get(key) else {
+            let Some(room) = state.rooms().get(key) else {
                 return;
             };
             if !room.direct || room.status != RoomStatus::Active {
@@ -697,7 +697,7 @@ impl Session {
     /// Room `key` as this connection shows it, if the user is in it.
     pub(crate) fn room_shown(&self, key: &str) -> Option<RoomShown> {
         let mut state = self.shared.store.state();
-        if state.rooms.get(key)?.status != RoomStatus::Active {
+        if state.rooms().get(key)?.status != RoomStatus::Active {
             return None;
         }
         let mut names = self.shared.names();
@@ -707,16 +707,16 @@ impl Session {
             let nick = names.nick(&peer);
             let first = state
                 .direct_room(&peer)
-                .and_then(|first| state.rooms.get(first))
+                .and_then(|first| state.rooms().get(first))
                 .map_or("", |first| hub_of(&first.uri));
-            let here = state.rooms.get(key).map_or("", |room| hub_of(&room.uri));
+            let here = state.rooms().get(key).map_or("", |room| hub_of(&room.uri));
             format!(
                 "mimid: {channel} is a second one-to-one room with {nick}, hosted by {here}; \
                  the private query {nick} is the one hosted by {first}. \
                  What is written here goes to this room."
             )
         });
-        let room = state.rooms.get(key)?;
+        let room = state.rooms().get(key)?;
         let members = members_of(room)
             .into_iter()
             .map(|(uri, op)| (names.identity(&uri), op))
@@ -964,7 +964,7 @@ impl Session {
     /// Message `key` with what showing it needs, if its room is shown as
     /// a channel or is a private query.
     pub(crate) fn message_shown(&self, key: &str) -> Option<MessageShown> {
-        let record = self.shared.store.state().messages.get(key)?.clone();
+        let record = self.shared.store.state().messages().get(key)?.clone();
         self.shown_record(record)
     }
 
@@ -979,7 +979,7 @@ impl Session {
         let me = self.me();
         let peer = {
             let state = self.shared.store.state();
-            let room = state.rooms.get(key)?;
+            let room = state.rooms().get(key)?;
             if room.status != RoomStatus::Active {
                 return None;
             }
@@ -1013,7 +1013,7 @@ impl Session {
         };
         let state = self.shared.store.state();
         let target = match &record.in_reply_to {
-            Some(Reply::Message(target)) => state.messages.get(target),
+            Some(Reply::Message(target)) => state.messages().get(target),
             _ => None,
         };
         let reply_to = target.map(|m| m.sender_msg_id.clone());
@@ -1048,7 +1048,7 @@ impl Session {
         self.shared
             .store
             .state()
-            .messages
+            .messages()
             .get(key)
             .is_some_and(|m| {
                 m.delivery.is_delivered()
@@ -1066,7 +1066,7 @@ impl Session {
             .shared
             .store
             .state()
-            .messages
+            .messages()
             .get(key)
             .is_some_and(|m| !m.delivery.is_delivered());
         if queued {
@@ -1078,7 +1078,7 @@ impl Session {
                 .shared
                 .store
                 .state()
-                .messages
+                .messages()
                 .get(key)
                 .map(|m| m.sender_msg_id.clone());
             if let Some(msgid) = msgid {

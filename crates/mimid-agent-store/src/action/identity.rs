@@ -249,7 +249,7 @@ impl Store {
                 Some(key) => key,
                 None => self.person_for(&mut state, user, changes),
             };
-            match state.people.get_mut(&key) {
+            match state.person_mut(&key) {
                 Some(person) if person.verified_scid.as_deref() != Some(scid) => {
                     person.verified_scid = Some(scid.to_owned());
                     person.verified_at = Some(at);
@@ -285,7 +285,7 @@ impl Store {
         let changed = {
             let mut state = self.state();
             let key = person_key(&state, contact);
-            match key.clone().and_then(|key| state.people.get_mut(&key)) {
+            match key.clone().and_then(|key| state.person_mut(&key)) {
                 Some(person) if person.verified_scid.is_some() => {
                     person.verified_scid = None;
                     person.verified_at = None;
@@ -437,8 +437,7 @@ impl Store {
         let (user, group) = {
             let mut state = self.state();
             let record = state
-                .clients
-                .get_mut(client)
+                .client_mut(client)
                 .ok_or_else(|| ActionError::NoSuchClient(client.to_owned()))?;
             let Some(fingerprint) = record.fingerprint.clone() else {
                 if verified {
@@ -470,7 +469,7 @@ impl Store {
         {
             let mut state = self.state();
             if let Some(key) = person_key(&state, &contact)
-                && let Some(person) = state.people.get_mut(&key)
+                && let Some(person) = state.person_mut(&key)
                 && person.verified_scid.is_some()
             {
                 person.verified_scid = None;
@@ -531,7 +530,7 @@ impl Store {
     fn name_of(&self, user: &str) -> String {
         let state = self.state();
         person_key(&state, user)
-            .and_then(|key| state.people.get(&key))
+            .and_then(|key| state.people().get(&key))
             .and_then(|p| p.display_name.clone())
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| user.to_owned())
@@ -625,7 +624,7 @@ fn person_key(state: &State, user: &str) -> Option<Key> {
         return Some(key.clone());
     }
     state
-        .people
+        .people()
         .values()
         .find(|p| normalized_uri(&p.user) == user)
         .map(|p| p.key.clone())
@@ -633,7 +632,7 @@ fn person_key(state: &State, user: &str) -> Option<Key> {
 
 /// The person of `user` (normalized), if there is one.
 fn person_of<'a>(state: &'a State, user: &str) -> Option<&'a Person> {
-    person_key(state, user).and_then(|key| state.people.get(&key))
+    person_key(state, user).and_then(|key| state.people().get(&key))
 }
 
 /// The sending device of a received message from `sender`, whose leaf's
@@ -658,12 +657,12 @@ pub(crate) fn snapshot(
     };
     let user = normalized_uri(sender);
     let device_verified = state
-        .clients
+        .clients()
         .get(&client)
         .is_some_and(|c| c.user == user && c.verified_at.is_some());
     let verified_scid = person_of(state, &user).and_then(|p| p.verified_scid.as_deref());
     let any_device = state
-        .clients
+        .clients()
         .values()
         .any(|c| c.user == user && c.verified_at.is_some());
     let trust = SenderTrust::of(binding, device_verified, verified_scid, any_device);
@@ -764,7 +763,7 @@ mod tests {
             "key": "p1", "user": BOB, "firstSeen": 0,
         }))
         .unwrap();
-        state.people.insert("p1".into(), person);
+        state.insert_person(person);
         state.reindex();
         let fingerprint = "123456789012345678901234567890";
         for c in [
@@ -772,7 +771,7 @@ mod tests {
             client("bare", None, false),
             client("gone", Some(fingerprint), true),
         ] {
-            state.clients.insert(c.key.clone(), c);
+            state.insert_client(c);
         }
         if let Some(scids) = scids {
             state.identities.people.insert(BOB.to_owned(), scids);

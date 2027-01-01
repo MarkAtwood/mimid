@@ -133,7 +133,7 @@ mod tests {
                 "status": "active",
             }))
             .unwrap();
-            state.rooms.insert("r1".to_owned(), room);
+            state.insert_room(room);
             Self {
                 state: Mutex::new(state),
                 names: Mutex::new(Names::new(ME)),

@@ -685,7 +685,7 @@ impl StoreApi for Client {
                 let state = lock(&self.shared.state);
                 state
                     .person_of_user(user)
-                    .and_then(|key| state.people.get(key))
+                    .and_then(|key| state.people().get(key))
                     .and_then(|person| person.did.clone())
             })
             .flatten();

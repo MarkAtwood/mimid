@@ -64,7 +64,7 @@ async fn notice(irc: &mut Irc) -> Msg {
 fn record(store: &Store, uri: &str) -> Option<(RoomStatus, Vec<String>)> {
     store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|r| r.uri == uri)
         .map(|r| {
@@ -79,7 +79,7 @@ fn record(store: &Store, uri: &str) -> Option<(RoomStatus, Vec<String>)> {
 fn uri_of(store: &Store, name: Option<&str>) -> Option<String> {
     store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|r| match name {
             Some(name) => r.name.as_deref() == Some(name),

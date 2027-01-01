@@ -114,7 +114,7 @@ fn roles() -> RoleData {
 fn role_in(store: &Store, uri: &str, user: &str) -> Option<u32> {
     store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|r| r.uri == uri)
         .and_then(|r| r.participants.iter().find(|p| p.user == user)?.role)
@@ -123,9 +123,9 @@ fn role_in(store: &Store, uri: &str, user: &str) -> Option<u32> {
 /// `store`'s ban record of `user` in room `uri`.
 fn ban_of(store: &Store, uri: &str, user: &str) -> Option<Ban> {
     let state = store.state();
-    let key = state.rooms.values().find(|r| r.uri == uri)?.key.clone();
+    let key = state.rooms().values().find(|r| r.uri == uri)?.key.clone();
     state
-        .bans
+        .bans()
         .values()
         .find(|b| b.room == key && b.user == user)
         .cloned()
@@ -304,7 +304,7 @@ async fn ban_unban_and_role_through_the_service() {
     // bob's devices are out of the group: his record of the room leaves.
     common::until_store("bob's room left at bob's", &bob.store, |s| {
         s.state()
-            .rooms
+            .rooms()
             .values()
             .any(|r| r.uri == room && r.status != RoomStatus::Active)
     })

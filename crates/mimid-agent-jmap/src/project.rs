@@ -655,7 +655,7 @@ impl JmapExt {
                     let person = {
                         let state = store.state();
                         state
-                            .clients
+                            .clients()
                             .get(&key)
                             .and_then(|c| state.person_of_user(&c.user).cloned())
                     };
@@ -716,7 +716,7 @@ impl JmapExt {
     /// `lastReadMessageId` and `lastReadAt` written where they differ. A
     /// JMAP write shows it already, so writes nothing.
     async fn project_read_position(&self, store: &Store, key: &str) -> Result<(), SyncError> {
-        let Some(position) = store.state().read_positions.get(key).cloned() else {
+        let Some(position) = store.state().read_positions().get(key).cloned() else {
             return Ok(());
         };
         let rendered = self
@@ -810,7 +810,8 @@ impl JmapExt {
             let key = record::invite_key(*number);
             let joined = {
                 let state = store.state();
-                state.rooms.contains_key(&key) || state.invite_room_keys.values().any(|k| *k == key)
+                state.rooms().contains_key(&key)
+                    || state.invite_room_keys.values().any(|k| *k == key)
             };
             if !joined {
                 self.destroy_unheld::<Chat>(&key).await;
@@ -877,7 +878,7 @@ impl JmapExt {
     /// else its `did`, `didChangedAt`, `reachable`, `displayName` and
     /// `blocked` written where they differ.
     async fn project_person(&self, store: &Store, key: &str, added: bool) -> Result<(), SyncError> {
-        let Some(person) = store.state().people.get(key).cloned() else {
+        let Some(person) = store.state().people().get(key).cloned() else {
             return Ok(());
         };
         let id = Id::from(key);
@@ -1001,7 +1002,7 @@ impl JmapExt {
         changed: bool,
         left: bool,
     ) -> Result<(), SyncError> {
-        let Some(room) = store.state().rooms.get(key).cloned() else {
+        let Some(room) = store.state().rooms().get(key).cloned() else {
             return Ok(());
         };
         // A call's own room gets no Chat and no object of its own: the
@@ -1090,14 +1091,14 @@ impl JmapExt {
         key: &str,
         added: bool,
     ) -> Result<(), SyncError> {
-        let Some(message) = store.state().messages.get(key).cloned() else {
+        let Some(message) = store.state().messages().get(key).cloned() else {
             return Ok(());
         };
         // A room with no Chat has nowhere to put a Message
         // (crate::render::Render::is_call_room).
         if store
             .state()
-            .rooms
+            .rooms()
             .get(&message.room)
             .is_some_and(crate::render::Render::is_call_room)
         {
@@ -1173,7 +1174,7 @@ impl JmapExt {
     /// A ban record as its ChatBan: made when absent, destroyed when the
     /// record is gone.
     async fn project_ban(&self, store: &Store, key: &str) -> Result<(), SyncError> {
-        let ban = store.state().bans.get(key).cloned();
+        let ban = store.state().bans().get(key).cloned();
         let id = Id::from(key);
         let existing = self.stored::<ChatBan>(&id).await?;
         match (ban, existing) {

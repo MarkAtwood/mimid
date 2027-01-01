@@ -717,7 +717,7 @@ async fn a_stalled_connections_store_action_finishes_after_daemon_stop() {
     tokio::time::timeout(
         WAIT,
         common::until_store("the action's room to be saved", &store, |store| {
-            store.state().rooms.contains_key(&room_key)
+            store.state().rooms().contains_key(&room_key)
         }),
     )
     .await

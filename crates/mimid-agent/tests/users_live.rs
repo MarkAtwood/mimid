@@ -331,7 +331,7 @@ async fn a_user_disabled_is_let_go_at_once_and_enabled_again() {
     common::until_store("bob's room saved", daemon.bob(), |s| {
         common::published_since(s, seq, |state, change| {
             matches!(change, Change::RoomAdded(key)
-                if state.rooms.get(key).is_some_and(|r| r.uri == room.uri))
+                if state.rooms().get(key).is_some_and(|r| r.uri == room.uri))
         })
     })
     .await;

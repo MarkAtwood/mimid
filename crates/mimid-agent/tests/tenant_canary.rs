@@ -326,7 +326,12 @@ async fn one_users_reads_and_deletes_never_reach_the_others_rows() {
     assert!(!alice_blobs.shares_lock(&elsewhere));
     {
         let state = store.state();
-        let records = format!("{:?} {:?} {:?}", state.rooms, state.messages, state.people);
+        let records = format!(
+            "{:?} {:?} {:?}",
+            state.rooms(),
+            state.messages(),
+            state.people()
+        );
         only_mine("the store's records", &records, &mine[..3], &bob);
     }
     let referenced = format!("{:?}", store.referenced_blobs());
@@ -663,7 +668,7 @@ async fn one_users_reads_and_deletes_never_reach_the_others_rows() {
     let store = Arc::clone(&daemon.alice);
     let message = store
         .state()
-        .messages
+        .messages()
         .values()
         .find(|m| m.body == "alice's second")
         .map(|m| m.key.clone())
@@ -736,12 +741,12 @@ async fn one_users_reads_and_deletes_never_reach_the_others_rows() {
         .unwrap();
     let state = records.load(BOB).unwrap().unwrap();
     let names: Vec<&str> = state
-        .messages
+        .messages()
         .values()
         .flat_map(|m| m.attachments.iter().map(|a| a.blob_id.as_str()))
         .collect();
     assert!(names.contains(&shared.as_str()), "{names:?}");
     assert!(names.contains(&bob.own_blob.as_str()), "{names:?}");
-    let bobs = format!("{:?} {:?}", state.rooms, state.messages);
+    let bobs = format!("{:?} {:?}", state.rooms(), state.messages());
     assert!(bobs.contains(&bob.markers[1]), "{bobs}");
 }

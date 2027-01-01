@@ -47,7 +47,7 @@ const B: &str = "b.example";
 fn room_key(store: &Store, uri: &str) -> Option<String> {
     store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|room| room.uri == uri)
         .map(|room| room.key.clone())
@@ -57,7 +57,7 @@ fn room_key(store: &Store, uri: &str) -> Option<String> {
 fn has(store: &Store, body: &str) -> bool {
     store
         .state()
-        .messages
+        .messages()
         .values()
         .any(|m| m.body == body && m.sender == Sender::User(BOB_B.to_owned()))
 }

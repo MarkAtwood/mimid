@@ -133,7 +133,7 @@ fn number(lines: &[String], uri: &str) -> String {
 fn active_room(store: &Store, uri: &str) -> Option<String> {
     store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|r| r.uri == uri && r.status == RoomStatus::Active)
         .map(|r| r.key.clone())
@@ -368,7 +368,7 @@ async fn the_catalogue_in_the_system_chat_across_two_providers() {
     // and his access answer follow.
     until_store("bob in alice's record of Openhouse", &alice.store, |s| {
         s.state()
-            .rooms
+            .rooms()
             .get(&open.key)
             .is_some_and(|r| r.participants.iter().any(|p| p.user == BOB_B))
     })
@@ -380,7 +380,7 @@ async fn the_catalogue_in_the_system_chat_across_two_providers() {
         .unwrap();
     until_store("Openhouse discoverable at bob", &bob.store, |s| {
         s.state()
-            .rooms
+            .rooms()
             .get(&chat_id)
             .is_some_and(|r| r.discoverable && r.open_join && r.access_set.is_some())
     })
@@ -412,7 +412,7 @@ async fn the_catalogue_in_the_system_chat_across_two_providers() {
         )
     );
     let book = active_room(&bob.store, &made).expect("the room is bob's");
-    let record = bob.store.state().rooms.get(&book).cloned().unwrap();
+    let record = bob.store.state().rooms().get(&book).cloned().unwrap();
     assert!(record.discoverable && record.open_join, "{record:#?}");
     let chats = client.get("Chat", Some(vec![book.as_str()])).await;
     assert_eq!(chats[0]["name"], "Book  club", "{chats:#?}");
@@ -426,7 +426,7 @@ async fn the_catalogue_in_the_system_chat_across_two_providers() {
     );
     until_store("Book club private at bob", &bob.store, |s| {
         s.state()
-            .rooms
+            .rooms()
             .get(&book)
             .is_some_and(|r| !r.discoverable && !r.open_join)
     })
@@ -468,7 +468,7 @@ async fn the_catalogue_in_the_system_chat_across_two_providers() {
     // none of them.
     bob.store.save().await.unwrap();
     for text in &system.asked {
-        for message in bob.store.state().messages.values() {
+        for message in bob.store.state().messages().values() {
             if message.body == *text {
                 assert_eq!(message.room, system.chat, "{text:?} left the system Chat");
             }
@@ -477,7 +477,7 @@ async fn the_catalogue_in_the_system_chat_across_two_providers() {
             !alice
                 .store
                 .state()
-                .messages
+                .messages()
                 .values()
                 .any(|m| m.body == *text),
             "{text:?} reached alice"

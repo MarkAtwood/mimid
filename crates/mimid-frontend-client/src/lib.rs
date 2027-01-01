@@ -1185,7 +1185,7 @@ mod tests {
             extra: Vec::new(),
         };
         apply_batch(&shared, added, &mut queued).await;
-        assert!(lock(&shared.state).messages.contains_key("M1"));
+        assert!(lock(&shared.state).messages().contains_key("M1"));
         let deleted = Changed {
             seq: 2,
             change: Change::MessageDeleted("M1".to_owned()),
@@ -1194,13 +1194,13 @@ mod tests {
             extra: Vec::new(),
         };
         apply_batch(&shared, deleted, &mut queued).await;
-        assert!(!lock(&shared.state).messages.contains_key("M1"));
+        assert!(!lock(&shared.state).messages().contains_key("M1"));
         let published = lock(&shared.feed).last();
 
         client.adopt(at, mirror::Typed::Message(Box::new(message)));
 
         assert!(
-            !lock(&shared.state).messages.contains_key("M1"),
+            !lock(&shared.state).messages().contains_key("M1"),
             "the late answer put the deleted message back"
         );
         assert_eq!(
@@ -1227,7 +1227,7 @@ mod tests {
 
         client.adopt(at, mirror::Typed::Message(Box::new(message)));
 
-        assert!(lock(&shared.state).messages.contains_key("M1"));
+        assert!(lock(&shared.state).messages().contains_key("M1"));
         assert_eq!(lock(&shared.feed).last(), published);
     }
 
@@ -1255,7 +1255,7 @@ mod tests {
 
         client.adopt(at, mirror::Typed::Message(Box::new(old)));
 
-        assert_eq!(lock(&shared.state).messages["M1"].body, "newer");
+        assert_eq!(lock(&shared.state).messages()["M1"].body, "newer");
         assert_eq!(lock(&shared.feed).last(), published);
     }
 

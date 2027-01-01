@@ -110,7 +110,7 @@ fn ban_key(caller: &impl Caller, key: &str, user: &str) -> Option<Key> {
     caller
         .store()
         .state()
-        .bans
+        .bans()
         .values()
         .find(|b| b.room == key && b.user == user)
         .map(|b| b.key.clone())
@@ -157,7 +157,7 @@ pub(super) async fn ban<C: Caller + Send>(
     let store = caller.store();
     if let Some(existing) = ban_key(caller, &key, &user) {
         if reason.is_none() && expires_at.is_none() {
-            let ban = store.state().bans.get(&existing).cloned();
+            let ban = store.state().bans().get(&existing).cloned();
             if let Some(ban) = ban {
                 caller.say(&format!(
                     "{who} is banned already in {room}: {}",
@@ -166,7 +166,7 @@ pub(super) async fn ban<C: Caller + Send>(
             }
             return;
         }
-        let Some(ban) = store.state().bans.get(&existing).cloned() else {
+        let Some(ban) = store.state().bans().get(&existing).cloned() else {
             return;
         };
         let reason = reason.or(ban.reason);
@@ -241,7 +241,7 @@ pub(super) async fn role<C: Caller + Send>(
         return;
     };
     let room = label(caller, &uri);
-    let Some(record) = caller.store().state().rooms.get(&key).cloned() else {
+    let Some(record) = caller.store().state().rooms().get(&key).cloned() else {
         return;
     };
     let Some(user) = user else {

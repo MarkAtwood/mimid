@@ -1,0 +1,12 @@
+{
+  "id": "mimid-mrtd",
+  "title": "agent-core: the bulk idle-close test fails under a loaded workspace run",
+  "description": "Seen on 2027-01-01 during a full `cargo nextest run --workspace\n--all-features`: 4769 tests, 4768 passed, this one failed.\n\n  mimid-agent-core\n  provider::tests::the_bulk_connection_opens_at_the_first_transfer_and_closes_when_idle\n  panicked at crates/mimid-agent-core/src/provider.rs:1545\n\nLine 1545 is the .expect(\"the idle bulk connection to be closed\") on a\ntokio::time::timeout(PROMPTLY, ...) waiting for the provider to drop\nan idle bulk connection.\n\nNOT THE CHANGE IT WAS SEEN UNDER. The run was testing bead\nmimid-hehk.260.1.1, which touches mimid-agent-store and the crates\nabove it. mimid-agent-core is BELOW the store in the crate map and was\nnot edited. Run alone on the same tree it passes:\n\n  PASS [0.313s] the_bulk_connection_opens_at_the_first_transfer_and_closes_when_idle\n\nWHAT IS ODD, AND WHY THIS IS A BEAD RATHER THAN A SHRUG. PROMPTLY is 5\nseconds and the idle period under test is 300ms, so the close had a\n16x margin and still did not arrive. Ordinary scheduling jitter is a\npoor explanation for that much. It may be load -- the run compiles and\nruns 4769 tests with nextest's default parallelism -- or it may be a\nrace between the idle timer and the transfer's completion that only\nopens when the runtime is starved. I did not reproduce it alone and am\nNOT claiming which; the point of the bead is that the observation is\nrecorded with its numbers rather than lost.\n\nThe test waits on an event, not a clock, so it is not a violation of\nthe AGENTS.md rule. The clock-dependent part is the 300ms idle period\nit is measuring, which is the thing under test and has to be a\nduration.\n\nWHERE TO START: run the whole workspace under load a few times and see\nwhether it recurs; if it does, instrument whether the idle timer fired\nlate or the close was sent and not observed.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2027-01-01T19:14:36.743975078Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2027-01-01T19:14:36.743975078Z"
+}

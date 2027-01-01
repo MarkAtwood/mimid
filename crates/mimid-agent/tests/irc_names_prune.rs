@@ -279,7 +279,7 @@ async fn a_room_forgotten_while_away_is_joined_again_by_name() {
         again
             .store
             .state()
-            .rooms
+            .rooms()
             .values()
             .any(|room| room.name.as_deref() == Some("Gone")),
         "JOIN {channel} did not host a new room"

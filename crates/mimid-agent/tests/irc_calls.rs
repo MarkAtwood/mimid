@@ -62,7 +62,7 @@ async fn answer(irc: &mut Irc, line: &str) -> String {
 fn uri_of(store: &mimid_agent_store::Store, name: &str) -> Option<String> {
     store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|r| r.name.as_deref() == Some(name))
         .map(|r| r.uri.clone())
@@ -94,7 +94,7 @@ async fn epoch_of(daemon: &Running, uri: &str) -> u64 {
 fn call_room(store: &mimid_agent_store::Store, uri: &str) -> Option<String> {
     store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|room| room.uri == uri && room.call && room.status == RoomStatus::Active)
         .map(|room| room.key.clone())
@@ -161,7 +161,7 @@ async fn the_call_verbs_reach_the_store_and_refuse_what_is_not_there() {
     assert_ne!(call_uri, parent, "{said}");
     let alice_call = call_room(&alice.store, &call_uri).expect("alice's call room");
     assert_eq!(
-        alice.store.state().rooms[&alice_call].parent.as_deref(),
+        alice.store.state().rooms()[&alice_call].parent.as_deref(),
         Some(parent.as_str())
     );
     until_store("bob's call room", &bob.store, |s| {
@@ -170,7 +170,7 @@ async fn the_call_verbs_reach_the_store_and_refuse_what_is_not_there() {
     .await;
     let bob_call = call_room(&bob.store, &call_uri).unwrap();
     assert_eq!(
-        bob.store.state().rooms[&bob_call].parent.as_deref(),
+        bob.store.state().rooms()[&bob_call].parent.as_deref(),
         Some(parent.as_str())
     );
 
@@ -223,7 +223,7 @@ async fn the_call_verbs_reach_the_store_and_refuse_what_is_not_there() {
     assert_eq!(at_bob.expose_secret(), expected.expose_secret());
 
     // No such call room: each command refuses, and nothing is made.
-    let rooms = alice.store.state().rooms.len();
+    let rooms = alice.store.state().rooms().len();
     for command in [
         "MIMID rekey mimi://a.example/r/nowhere",
         "MIMID media-secret mimi://a.example/r/nowhere",
@@ -232,7 +232,7 @@ async fn the_call_verbs_reach_the_store_and_refuse_what_is_not_there() {
         let said = answer(&mut a, command).await;
         assert!(said.contains("you are not in"), "{command}: {said}");
     }
-    assert_eq!(alice.store.state().rooms.len(), rooms);
+    assert_eq!(alice.store.state().rooms().len(), rooms);
 
     // A call among someone the parent does not have is refused before
     // anything is hosted (room-policy-04 §5's subset rule).
@@ -245,7 +245,7 @@ async fn the_call_verbs_reach_the_store_and_refuse_what_is_not_there() {
         said.contains("mimi://a.example/u/carol is not in the parent room"),
         "{said}"
     );
-    assert_eq!(alice.store.state().rooms.len(), rooms);
+    assert_eq!(alice.store.state().rooms().len(), rooms);
 
     // The usage lines for the malformed forms.
     for (line, usage) in [

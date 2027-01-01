@@ -139,24 +139,21 @@ fn state() -> State {
         first_seen: 1_700_000_000_000,
         ext: BTreeMap::new(),
     });
-    state.clients.insert(
-        "aaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-        Client {
-            key: "aaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            user: ALICE.to_owned(),
-            signature_key: "00ff".to_owned(),
-            fingerprint: Some("0".repeat(30)),
-            binding: serde_json::from_value(json!({"kind": "x509Unverified",
+    state.insert_client(Client {
+        key: "aaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+        user: ALICE.to_owned(),
+        signature_key: "00ff".to_owned(),
+        fingerprint: Some("0".repeat(30)),
+        binding: serde_json::from_value(json!({"kind": "x509Unverified",
                                                    "certificate": "ab", "expired": true,
                                                    "problem": "p"}))
-            .unwrap(),
-            first_seen: 1_700_000_000_000,
-            last_seen: 1_700_000_000_100,
-            verified_at: None,
-            left_at: Some(1_700_000_000_200),
-            ext: BTreeMap::from([("irc".to_owned(), json!({"n": 1}))]),
-        },
-    );
+        .unwrap(),
+        first_seen: 1_700_000_000_000,
+        last_seen: 1_700_000_000_100,
+        verified_at: None,
+        left_at: Some(1_700_000_000_200),
+        ext: BTreeMap::from([("irc".to_owned(), json!({"n": 1}))]),
+    });
     let mut first = message("M1", "R1", 1, Sender::User(ALICE.to_owned()), 1);
     first.expiry = mimid_agent_store::record::MessageExpiry {
         sender_expires_at: Some(1_800_000_000_000),
@@ -225,29 +222,23 @@ fn state() -> State {
     for m in [first, unknown, gone_room, notice, device] {
         state.insert_message(m);
     }
-    state.bans.insert(
-        "B1".to_owned(),
-        Ban {
-            key: "B1".to_owned(),
-            room: "GONE".to_owned(),
-            user: CAROL.to_owned(),
-            banned_by: BOB.to_owned(),
-            reason: Some("spam".to_owned()),
-            expires_at: Some(1_800_000_000_000),
-            ext: BTreeMap::new(),
-        },
-    );
-    state.read_positions.insert(
-        "C1".to_owned(),
-        ReadPosition {
-            key: "C1".to_owned(),
-            room: "R1".to_owned(),
-            message: Some("M1".to_owned()),
-            at: Some(1_700_000_002_000),
-            ext: BTreeMap::new(),
-        },
-    );
-    state.pending_attachments = serde_json::from_value(json!([
+    state.insert_ban(Ban {
+        key: "B1".to_owned(),
+        room: "GONE".to_owned(),
+        user: CAROL.to_owned(),
+        banned_by: BOB.to_owned(),
+        reason: Some("spam".to_owned()),
+        expires_at: Some(1_800_000_000_000),
+        ext: BTreeMap::new(),
+    });
+    state.insert_read_position(ReadPosition {
+        key: "C1".to_owned(),
+        room: "R1".to_owned(),
+        message: Some("M1".to_owned()),
+        at: Some(1_700_000_002_000),
+        ext: BTreeMap::new(),
+    });
+    for pending in serde_json::from_value::<Vec<_>>(json!([
         {"message": "M1", "room": "mimi://a.example/r/one", "number": 1,
          "part": {"contentType": "text/plain", "url": "https://a.example/x", "expires": 0,
                   "size": 3, "encAlg": 1, "key": "00", "nonce": "00", "aad": "",
@@ -255,13 +246,16 @@ fn state() -> State {
                   "filename": "b.txt"},
          "attempts": 1, "nextTry": 5},
     ]))
-    .unwrap();
-    state.tombstones.insert(Tombstone::Message {
+    .unwrap()
+    {
+        state.push_pending_attachment(pending);
+    }
+    state.insert_tombstone(Tombstone::Message {
         room: "R1".to_owned(),
         reference: Octets([5; 10]),
         generation: 0,
     });
-    state.tombstones.insert(Tombstone::Room {
+    state.insert_tombstone(Tombstone::Room {
         key: "R9".to_owned(),
         uri: "mimi://a.example/r/nine".to_owned(),
     });
@@ -329,7 +323,7 @@ fn a_save_writes_only_what_changed() {
     assert_eq!(first, 17);
     assert_eq!(db.save(&state).unwrap(), 0, "nothing changed");
 
-    state.messages.get_mut("M2").unwrap().body = "changed".to_owned();
+    state.message_mut("M2").unwrap().body = "changed".to_owned();
     assert_eq!(db.save(&state).unwrap(), 1);
     // A local delete: the message row goes with its pending attachment
     // (bead mimid-hehk.291), two tombstone rows come (its first version
@@ -357,8 +351,8 @@ fn queued_changes_and_lifted_bans_read_back_and_go() {
     let mut state = state();
     let mut db = database(&dir);
     db.save(&state).unwrap();
-    let before = state.messages["M1"].clone();
-    let pending = state.pending_attachments[0].clone();
+    let before = state.messages()["M1"].clone();
+    let pending = state.pending_attachments()[0].clone();
     state.queue_change(QueuedChange {
         mimi_id: Octets([7; 32]),
         message: "M1".to_owned(),
@@ -374,7 +368,7 @@ fn queued_changes_and_lifted_bans_read_back_and_go() {
             edited_at: Some(1_700_000_000_000),
         },
     });
-    state.lifted_bans = state.bans.values().cloned().collect();
+    state.lifted_bans = state.bans().values().cloned().collect();
     assert_eq!(db.save(&state).unwrap(), 2, "two meta rows");
     drop(db);
     let mut db = database(&dir);
@@ -562,7 +556,7 @@ fn tombstones_saved_without_generations_read_as_generation_zero() {
     assert_eq!(read.tombstone_generation, 0);
     let message_tombstones = |state: &State| {
         state
-            .tombstones
+            .tombstones()
             .iter()
             .filter(|t| matches!(t, Tombstone::Message { generation: 0, .. }))
             .count()
@@ -718,19 +712,16 @@ fn a_removed_rooms_queued_records_are_not_saved_again() {
         ext: BTreeMap::new(),
     });
     state.insert_message(message("M1", "R1", 1, Sender::User(ALICE.to_owned()), 1));
-    state.bans.insert(
-        "B1".to_owned(),
-        Ban {
-            key: "B1".to_owned(),
-            room: "R1".to_owned(),
-            user: CAROL.to_owned(),
-            banned_by: ALICE.to_owned(),
-            reason: Some("spam".to_owned()),
-            expires_at: None,
-            ext: BTreeMap::new(),
-        },
-    );
-    state.lifted_bans = state.bans.values().cloned().collect();
+    state.insert_ban(Ban {
+        key: "B1".to_owned(),
+        room: "R1".to_owned(),
+        user: CAROL.to_owned(),
+        banned_by: ALICE.to_owned(),
+        reason: Some("spam".to_owned()),
+        expires_at: None,
+        ext: BTreeMap::new(),
+    });
+    state.lifted_bans = state.bans().values().cloned().collect();
     state.queue_change(QueuedChange {
         mimi_id: Octets([7; 32]),
         message: "M1".to_owned(),

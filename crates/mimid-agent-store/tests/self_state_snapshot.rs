@@ -291,7 +291,7 @@ fn table(store: &Store) -> Vec<VersionedEntry> {
 fn person(store: &Store, user: &str) -> Option<(Option<String>, bool)> {
     store
         .state()
-        .people
+        .people()
         .values()
         .find(|p| p.user == user)
         .map(|p| (p.display_name.clone(), p.blocked))

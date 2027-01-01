@@ -207,7 +207,7 @@ impl Caller for SystemChat {
     fn room_named(&mut self, name: &str) -> Option<String> {
         self.store
             .state()
-            .rooms
+            .rooms()
             .get(name)
             .and_then(|room| scan::room_uri(&room.uri))
     }
@@ -218,7 +218,7 @@ impl Caller for SystemChat {
         let from_room = self
             .store
             .state()
-            .rooms
+            .rooms()
             .values()
             .find(|room| scan::room_uri(&room.uri).as_deref() == Some(uri))
             .and_then(|room| room.name.clone())

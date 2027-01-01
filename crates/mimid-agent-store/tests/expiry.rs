@@ -234,7 +234,7 @@ async fn pair(server: &Server, dir: &Path) -> Pair {
 fn key_of(store: &Store, text: &str) -> Option<Key> {
     store
         .state()
-        .messages
+        .messages()
         .values()
         .find(|m| m.body == text)
         .map(|m| m.key.clone())
@@ -325,7 +325,7 @@ async fn send_from_bob(pair: &Pair, text: &str, expiry: MessageExpiry) -> Key {
 /// the epoch he is at now. Woken by the server and alice's stream, never
 /// by the clock.
 async fn advance_room_epoch(pair: &Pair) {
-    let uri = pair.alice.state().rooms[&pair.room_a].uri.clone();
+    let uri = pair.alice.state().rooms()[&pair.room_a].uri.clone();
     let epoch = pair.bob.agent().lock().await.epoch(&uri).unwrap();
     let agent = pair.alice.agent();
     let mut alice = agent.lock().await;
@@ -403,7 +403,7 @@ async fn a_refusal_does_not_quote_a_disappearing_message() {
             pair.bob.sync().await.unwrap();
             let state = pair.bob.state();
             let told = state
-                .messages
+                .messages()
                 .values()
                 .filter(|m| {
                     matches!(
@@ -427,7 +427,7 @@ async fn a_refusal_does_not_quote_a_disappearing_message() {
     for (key, text, disappearing) in &cases {
         let state = pair.bob.state();
         let notice = state
-            .messages
+            .messages()
             .values()
             .find(|m| {
                 matches!(
@@ -505,14 +505,14 @@ async fn the_senders_time_deletes_every_copy_and_its_blobs() {
         .unwrap();
     pair.alice.save().await.unwrap();
     assert_eq!(
-        pair.alice.state().messages[&key_a].expiry,
+        pair.alice.state().messages()[&key_a].expiry,
         at(expected),
         "the sender's copy keeps the whole second sent"
     );
     let key_b = sync_until_stored(&pair.bob, &pair.changes, "timed").await;
     let (bob_blob, bob_expiry) = {
         let state = pair.bob.state();
-        let m = &state.messages[&key_b];
+        let m = &state.messages()[&key_b];
         (m.attachments[0].blob_id.clone(), m.expiry)
     };
     assert_eq!(bob_expiry, at(expected));
@@ -529,11 +529,11 @@ async fn the_senders_time_deletes_every_copy_and_its_blobs() {
         let seq = store.last_seq();
         assert_eq!(store.expire_due(expected), std::slice::from_ref(key));
         store.save().await.unwrap();
-        assert!(!store.state().messages.contains_key(key));
+        assert!(!store.state().messages().contains_key(key));
         assert!(
             store
                 .state()
-                .tombstones
+                .tombstones()
                 .iter()
                 .any(|t| matches!(t, Tombstone::Message { .. })),
             "a tombstone keeps a delivery again out"
@@ -569,9 +569,9 @@ async fn edits_and_retractions_keep_the_expiry() {
     // An edit carrying another expiry, sent past the store.
     let (uri, first) = {
         let state = pair.alice.state();
-        let m = &state.messages[&key_a];
+        let m = &state.messages()[&key_a];
         (
-            state.rooms[&m.room].uri.clone(),
+            state.rooms()[&m.room].uri.clone(),
             mimi_content::MessageId(m.mimi_id.unwrap().0),
         )
     };
@@ -587,22 +587,22 @@ async fn edits_and_retractions_keep_the_expiry() {
         .await
         .unwrap();
     sync_until_stored(&pair.bob, &pair.changes, "v3").await;
-    assert_eq!(pair.bob.state().messages[&key_b].expiry, at(expected));
-    assert_eq!(pair.alice.state().messages[&key_a].expiry, at(expected));
+    assert_eq!(pair.bob.state().messages()[&key_b].expiry, at(expected));
+    assert_eq!(pair.alice.state().messages()[&key_a].expiry, at(expected));
 
     pair.alice.retract(&key_a).await.unwrap();
     pair.alice.save().await.unwrap();
     let mut watch = pair.changes.watch(&pair.bob);
     loop {
         pair.bob.sync().await.unwrap();
-        if pair.bob.state().messages[&key_b].deleted.is_some() {
+        if pair.bob.state().messages()[&key_b].deleted.is_some() {
             break;
         }
         watch.again("the retraction to reach bob").await;
     }
     {
         let state = pair.bob.state();
-        let m = &state.messages[&key_b];
+        let m = &state.messages()[&key_b];
         assert!(m.deleted.is_some_and(|d| d.for_all) && m.body.is_empty());
         assert_eq!(m.expiry, at(expected), "a retraction keeps the expiry");
     }
@@ -728,8 +728,8 @@ async fn read_rules_delete_the_receivers_copy_only() {
     let burn_b = sync_until_stored(&pair.bob, &pair.changes, "burn").await;
     let after_b = sync_until_stored(&pair.bob, &pair.changes, "after").await;
     let plain_b = sync_until_stored(&pair.bob, &pair.changes, "plain").await;
-    assert_eq!(pair.bob.state().messages[&burn_b].expiry, burn);
-    assert_eq!(pair.bob.state().messages[&after_b].expiry, after);
+    assert_eq!(pair.bob.state().messages()[&burn_b].expiry, burn);
+    assert_eq!(pair.bob.state().messages()[&after_b].expiry, after);
     assert_eq!(pair.bob.next_expiry(), None, "nothing read yet");
 
     // The sender's own copy has no read rule here.
@@ -738,7 +738,7 @@ async fn read_rules_delete_the_receivers_copy_only() {
     let seq = pair.bob.last_seq();
     assert!(pair.bob.mark_read(&burn_b, now_ms()).starts_expiry());
     pair.bob.save().await.unwrap();
-    assert!(!pair.bob.state().messages.contains_key(&burn_b));
+    assert!(!pair.bob.state().messages().contains_key(&burn_b));
     assert_eq!(
         published_since(&pair.bob, seq),
         [Change::MessageExpired(burn_b.clone())]
@@ -757,18 +757,18 @@ async fn read_rules_delete_the_receivers_copy_only() {
         Some(read),
     );
     pair.bob.save().await.unwrap();
-    assert_eq!(pair.bob.state().messages[&after_b].read_at, Some(read));
+    assert_eq!(pair.bob.state().messages()[&after_b].read_at, Some(read));
     // A read position reads every received message up to it, not only
     // those with a read rule (decision mimid-1wgh.11.11.4); the read
     // rule alone sets an expiry.
-    assert_eq!(pair.bob.state().messages[&plain_b].read_at, Some(read));
+    assert_eq!(pair.bob.state().messages()[&plain_b].read_at, Some(read));
     assert_eq!(pair.bob.next_expiry(), Some(read + 2_000));
     assert!(pair.bob.expire_due(read + 1_999).is_empty());
     assert_eq!(pair.bob.expire_due(read + 2_000), [after_b]);
-    assert!(pair.bob.state().messages.contains_key(&plain_b));
+    assert!(pair.bob.state().messages().contains_key(&plain_b));
 
     for key in [&burn_a, &after_a, &plain_a] {
-        assert!(pair.alice.state().messages.contains_key(key));
+        assert!(pair.alice.state().messages().contains_key(key));
     }
     assert_eq!(pair.alice.next_expiry(), None);
 }
@@ -808,11 +808,11 @@ async fn a_shared_read_mark_reads_what_it_covers_and_what_arrives_under_it() {
     let late_after_a = send(&pair, "late after", after).await;
     let (accepted_at, message_id, room) = {
         let state = pair.alice.state();
-        let marked = &state.messages[&late_after_a];
+        let marked = &state.messages()[&late_after_a];
         (
             marked.accepted_at,
             marked.mimi_id.expect("a message id").0,
-            state.rooms[&pair.room_a].uri.clone(),
+            state.rooms()[&pair.room_a].uri.clone(),
         )
     };
     let read_at = now_ms();
@@ -831,7 +831,7 @@ async fn a_shared_read_mark_reads_what_it_covers_and_what_arrives_under_it() {
     );
     assert_eq!(merged.applied.len(), 1, "{merged:?}");
     pair.bob.save().await.unwrap();
-    assert!(!pair.bob.state().messages.contains_key(&held), "burned");
+    assert!(!pair.bob.state().messages().contains_key(&held), "burned");
     assert_eq!(
         published_since(&pair.bob, seq),
         [Change::MessageExpired(held.clone())]
@@ -841,11 +841,11 @@ async fn a_shared_read_mark_reads_what_it_covers_and_what_arrives_under_it() {
     send(&pair, "above burn", burn).await;
     let seq = pair.bob.last_seq();
     let above = sync_until_stored(&pair.bob, &pair.changes, "above burn").await;
-    assert_eq!(pair.bob.state().messages[&above].read_at, None, "unread");
+    assert_eq!(pair.bob.state().messages()[&above].read_at, None, "unread");
     assert_eq!(key_of(&pair.bob, "late burn"), None, "never stored");
     let late_after = key_of(&pair.bob, "late after").expect("stored");
     assert_eq!(
-        pair.bob.state().messages[&late_after].read_at,
+        pair.bob.state().messages()[&late_after].read_at,
         Some(read_at),
         "read on arrival, at the mark's read time"
     );
@@ -993,7 +993,7 @@ async fn a_rooms_policy_deletes_older_messages_here_only() {
     let pair = pair(&server, dir.path()).await;
     let key_a = send(&pair, "kept for ten seconds", MessageExpiry::default()).await;
     let key_b = sync_until_stored(&pair.bob, &pair.changes, "kept for ten seconds").await;
-    let arrived = pair.bob.state().messages[&key_b].received_at;
+    let arrived = pair.bob.state().messages()[&key_b].received_at;
     let seq = pair.bob.last_seq();
     assert!(pair.bob.set_message_expiry(&pair.room_b, Some(10)));
     pair.bob.save().await.unwrap();
@@ -1002,21 +1002,21 @@ async fn a_rooms_policy_deletes_older_messages_here_only() {
         [Change::RoomChanged(pair.room_b.clone())]
     );
     assert_eq!(
-        pair.bob.state().rooms[&pair.room_b].message_expiry_seconds,
+        pair.bob.state().rooms()[&pair.room_b].message_expiry_seconds,
         Some(10)
     );
     assert_eq!(pair.bob.next_expiry(), Some(arrived + 10_001));
     assert!(pair.bob.expire_due(arrived + 10_000).is_empty());
     assert_eq!(pair.bob.expire_due(arrived + 10_001), [key_b]);
-    assert!(pair.alice.state().messages.contains_key(&key_a));
+    assert!(pair.alice.state().messages().contains_key(&key_a));
     assert_eq!(
-        pair.alice.state().rooms[&pair.room_a].message_expiry_seconds,
+        pair.alice.state().rooms()[&pair.room_a].message_expiry_seconds,
         None
     );
     // 0 and None are both off.
     assert!(pair.bob.set_message_expiry(&pair.room_b, Some(0)));
     assert_eq!(
-        pair.bob.state().rooms[&pair.room_b].message_expiry_seconds,
+        pair.bob.state().rooms()[&pair.room_b].message_expiry_seconds,
         None
     );
     assert!(!pair.bob.set_message_expiry("no such room", Some(5)));
@@ -1114,7 +1114,7 @@ async fn send_file(pair: &Pair, text: &str, content: &[u8]) -> (Key, String, Key
         .unwrap();
     pair.alice.save().await.unwrap();
     let key_b = sync_until_stored(&pair.bob, &pair.changes, text).await;
-    let received = pair.bob.state().messages[&key_b].attachments[0]
+    let received = pair.bob.state().messages()[&key_b].attachments[0]
         .blob_id
         .clone();
     assert!(pair.bob.blobs().unwrap().get(&received).unwrap().is_some());
@@ -1146,7 +1146,7 @@ async fn a_retracted_messages_attachment_blob_goes_after_the_save() {
     watch
         .until("bob to apply the retraction", async || {
             pair.bob.sync().await.unwrap();
-            match pair.bob.state().messages[&key_b].deleted {
+            match pair.bob.state().messages()[&key_b].deleted {
                 Some(_) => common::Outcome::Ready(()),
                 None => common::Outcome::Waiting,
             }
@@ -1190,7 +1190,7 @@ fn queue_retraction(store: &Store, key: &Key, marker: &str) {
     use mimid_agent_store::report::KeptFrank;
 
     let mut state = store.state();
-    let message = state.messages.get_mut(key).expect("the message to retract");
+    let message = state.message_mut(key).expect("the message to retract");
     message.body = format!("{marker} body");
     message.edit_history = vec![Revision {
         body: format!("{marker} history"),
@@ -1486,18 +1486,15 @@ async fn an_expired_bans_lift_is_recorded_before_the_receive_fails() {
     // Bob's room no longer holds carol banned, so the expired record is
     // lifted without a request to the provider.
     let key = pair.bob.new_key();
-    pair.bob.state().bans.insert(
-        key.clone(),
-        Ban {
-            key: key.clone(),
-            room: pair.room_b.clone(),
-            user: "mimi://a.example/u/carol".to_owned(),
-            banned_by: BOB.to_owned(),
-            reason: None,
-            expires_at: Some(0),
-            ext: BTreeMap::new(),
-        },
-    );
+    pair.bob.state().insert_ban(Ban {
+        key: key.clone(),
+        room: pair.room_b.clone(),
+        user: "mimi://a.example/u/carol".to_owned(),
+        banned_by: BOB.to_owned(),
+        reason: None,
+        expires_at: Some(0),
+        ext: BTreeMap::new(),
+    });
 
     // A delivery for bob's next receive to fail on, and a message of his
     // own in the outbox whose send can be held, so the sync stops in
@@ -1565,7 +1562,7 @@ async fn an_expired_bans_lift_is_recorded_before_the_receive_fails() {
     held.release();
     let result = syncing.await;
     assert!(matches!(result, Err(SyncError::Agent(_))), "{result:?}");
-    assert!(!pair.bob.state().bans.contains_key(&key), "record lifted");
+    assert!(!pair.bob.state().bans().contains_key(&key), "record lifted");
 
     // The next successful sync reads the delivery and does not make the
     // lift again.
@@ -1695,7 +1692,10 @@ async fn an_expired_bans_successful_unban_is_recorded_before_the_receive_fails()
     held.release();
     let result = syncing.await;
     assert!(matches!(result, Err(SyncError::Agent(_))), "{result:?}");
-    assert!(!pair.alice.state().bans.contains_key(&key), "record lifted");
+    assert!(
+        !pair.alice.state().bans().contains_key(&key),
+        "record lifted"
+    );
 
     // The next sync succeeds (the trigger may be refused as a message
     // from a client the ban removed, which is a problem, not a failed

@@ -405,7 +405,7 @@ fn person_key<C: Caller + Send>(caller: &C, user: &str) -> Option<Key> {
     }
     let user = normalized_uri(user);
     state
-        .people
+        .people()
         .values()
         .find(|p| normalized_uri(&p.user) == user)
         .map(|p| p.key.clone())
@@ -426,7 +426,7 @@ pub(super) fn contacts<C: Caller + Send>(caller: &mut C) {
     let (mut people, forgotten): (Vec<Person>, usize) = {
         let state = store.state();
         (
-            state.people.values().cloned().collect(),
+            state.people().values().cloned().collect(),
             state.forgotten_blocks.len(),
         )
     };

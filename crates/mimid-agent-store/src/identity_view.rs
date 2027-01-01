@@ -165,7 +165,7 @@ pub fn grouped(digits: &str) -> String {
 fn current_devices(state: &State, person: Option<&Person>, user: &str) -> Vec<Device> {
     let own_client = state.identities.own_client.as_deref();
     devices_of(
-        state.clients.values().filter(|c| c.left_at.is_none()),
+        state.clients().values().filter(|c| c.left_at.is_none()),
         person,
         user,
     )
@@ -191,10 +191,10 @@ pub fn view(state: &State, user: &str) -> View {
     let me = normalized_uri(&state.user).into_owned();
     let person = state
         .person_of_user(user)
-        .and_then(|key| state.people.get(key))
+        .and_then(|key| state.people().get(key))
         .or_else(|| {
             state
-                .people
+                .people()
                 .values()
                 .find(|p| normalized_uri(&p.user) == contact)
         });
@@ -228,7 +228,7 @@ pub fn view(state: &State, user: &str) -> View {
         }),
         (None, None) => None,
     };
-    let seen = scids.is_some() || state.clients.values().any(|c| c.user == contact);
+    let seen = scids.is_some() || state.clients().values().any(|c| c.user == contact);
     let devices = seen.then(|| current_devices(state, person, &contact));
     let pinned = scids.and_then(|s| s.pinned.as_deref());
     let verified = person
@@ -273,7 +273,7 @@ impl Store {
         let mut state = self.state();
         let mut people = BTreeMap::new();
         let mut moved = Vec::new();
-        for person in state.people.values() {
+        for person in state.people().values() {
             let user = normalized_uri(&person.user).into_owned();
             let scids = Scids {
                 pinned: agent.pinned_scid(&user).map(str::to_owned),
@@ -291,7 +291,7 @@ impl Store {
             }
         }
         if state.identities.own_scid != own_scid {
-            moved = state.people.keys().cloned().collect();
+            moved = state.people().keys().cloned().collect();
         }
         state.identities = Identities {
             own_scid,

@@ -114,7 +114,6 @@ use crate::record::{
     Ban, CatalogueDetails, CatalogueRoom, Client, DetailsSource, Key, Message, Person,
     ReadPosition, Room, Sighting, SightingKind, Tombstone,
 };
-use crate::retry::PendingAttachment;
 use crate::self_state::codec::{SelfState, Snapshot, Version, VersionedEntry};
 use crate::self_state::merge::{Key as SelfStateKey, SelfStateTable};
 use crate::state::State;
@@ -565,16 +564,16 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
             json(&state.unechoed_ops)?,
         );
     }
-    for r in state.rooms.values() {
+    for r in state.rooms().values() {
         put("rooms", r.key.clone(), vec![text(&r.uri)], json(r)?);
     }
-    for p in state.people.values() {
+    for p in state.people().values() {
         put("people", p.key.clone(), vec![text(&p.user)], json(p)?);
     }
-    for c in state.clients.values() {
+    for c in state.clients().values() {
         put("clients", c.key.clone(), vec![text(&c.user)], json(c)?);
     }
-    for m in state.messages.values() {
+    for m in state.messages().values() {
         let seq = i64::try_from(m.seq).map_err(|_| malformed("a sequence number past i64"))?;
         put(
             "messages",
@@ -583,10 +582,10 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
             json(m)?,
         );
     }
-    for b in state.bans.values() {
+    for b in state.bans().values() {
         put("bans", b.key.clone(), vec![text(&b.room)], json(b)?);
     }
-    for r in state.read_positions.values() {
+    for r in state.read_positions().values() {
         put(
             "read_positions",
             r.key.clone(),
@@ -595,10 +594,10 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
         );
     }
     // Kept in order: the key is the position, zero-padded.
-    for (i, p) in state.pending_attachments.iter().enumerate() {
+    for (i, p) in state.pending_attachments().iter().enumerate() {
         put("pending_attachments", format!("{i:010}"), vec![], json(p)?);
     }
-    for t in &state.tombstones {
+    for t in state.tombstones() {
         let record = json(t)?;
         put("tombstones", record.clone(), vec![], record);
     }
@@ -933,21 +932,29 @@ impl Database {
         if let Some(row) = meta.get(UNECHOED_OPS) {
             state.unechoed_ops = unechoed_ops(from_json("meta", UNECHOED_OPS, &row.record)?);
         }
-        state.rooms = keyed::<Room>(&rows["rooms"], "rooms", |r| &r.key)?;
-        state.people = keyed::<Person>(&rows["people"], "people", |r| &r.key)?;
-        state.clients = keyed::<Client>(&rows["clients"], "clients", |r| &r.key)?;
-        state.messages = keyed::<Message>(&rows["messages"], "messages", |r| &r.key)?;
-        state.bans = keyed::<Ban>(&rows["bans"], "bans", |r| &r.key)?;
-        state.read_positions =
-            keyed::<ReadPosition>(&rows["read_positions"], "read_positions", |r| &r.key)?;
+        let mut pending_attachments = Vec::new();
         for (key, row) in &rows["pending_attachments"] {
-            let p: PendingAttachment = from_json("pending_attachments", key, &row.record)?;
-            state.pending_attachments.push(p);
+            pending_attachments.push(from_json("pending_attachments", key, &row.record)?);
         }
+        let mut tombstones = BTreeSet::new();
         for (key, row) in &rows["tombstones"] {
             let t: Tombstone = from_json("tombstones", key, &row.record)?;
-            state.tombstones.insert(t);
+            tombstones.insert(t);
         }
+        state.load_records(crate::state::Records {
+            rooms: keyed::<Room>(&rows["rooms"], "rooms", |r| &r.key)?,
+            people: keyed::<Person>(&rows["people"], "people", |r| &r.key)?,
+            clients: keyed::<Client>(&rows["clients"], "clients", |r| &r.key)?,
+            messages: keyed::<Message>(&rows["messages"], "messages", |r| &r.key)?,
+            bans: keyed::<Ban>(&rows["bans"], "bans", |r| &r.key)?,
+            read_positions: keyed::<ReadPosition>(
+                &rows["read_positions"],
+                "read_positions",
+                |r| &r.key,
+            )?,
+            pending_attachments,
+            tombstones,
+        });
         state.catalogue = self.read_catalogue()?;
         state.reindex();
         // What is saved is what this state writes, so a record written

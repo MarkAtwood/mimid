@@ -235,14 +235,14 @@ async fn the_client_sees_the_same_lines_in_and_out_of_process_and_through_mimid_
         {
             let state = alice.store.state();
             let room = state
-                .rooms
+                .rooms()
                 .values()
                 .find(|r| r.name.as_deref() == Some("lobby"))
                 .expect("the room JOIN hosted is the agent's");
             assert_eq!(room.subject.as_deref(), Some("the subject"));
             assert!(
                 state
-                    .messages
+                    .messages()
                     .values()
                     .any(|m| m.room == room.key && m.body == "hello over either path")
             );
@@ -539,12 +539,15 @@ async fn agent_down_is_told_and_every_write_is_refused() {
     {
         let state = again.store.state();
         assert!(
-            !state.messages.values().any(|m| m.body == "sent while down"),
+            !state
+                .messages()
+                .values()
+                .any(|m| m.body == "sent while down"),
             "a refused PRIVMSG was kept and sent later"
         );
         assert!(
             !state
-                .rooms
+                .rooms()
                 .values()
                 .any(|r| r.name.as_deref() == Some("while-down")),
             "a refused JOIN hosted a room later"
@@ -642,7 +645,7 @@ async fn what_the_socket_does_not_carry_is_answered() {
         alice
             .store
             .state()
-            .rooms
+            .rooms()
             .values()
             .any(|r| r.discoverable && !r.open_join),
         "the agent's record of #calls is discoverable"
@@ -760,7 +763,7 @@ async fn room_commands(
     .await;
     let uri = store
         .state()
-        .rooms
+        .rooms()
         .values()
         .find(|r| r.name.as_deref() == Some("deck"))
         .map(|r| r.uri.clone())
@@ -830,7 +833,7 @@ async fn the_room_commands_answer_the_same_in_and_out_of_process() {
             alice
                 .store
                 .state()
-                .messages
+                .messages()
                 .values()
                 .any(|m| m.body == "gone once read" && m.expiry.burn_on_read),
             "the burn was sent"
@@ -900,7 +903,7 @@ async fn edit_commands(
     irc.send("PRIVMSG #memo :a draft line").await;
     common::until_store("the line at the hub", store, |s| {
         s.state()
-            .messages
+            .messages()
             .values()
             .any(|m| m.body == "a draft line" && m.mimi_id.is_some())
     })
@@ -908,7 +911,7 @@ async fn edit_commands(
     irc.sync().await;
     let msgid = store
         .state()
-        .messages
+        .messages()
         .values()
         .find(|m| m.body == "a draft line")
         .unwrap()
@@ -941,7 +944,7 @@ async fn edit_commands(
 async fn edit_answers_the_same_in_and_out_of_process_and_through_mimid_irc() {
     let edited =
         |store: &mimid_agent_store::Store, msgid: &str| {
-            store.state().messages.values().any(|m| {
+            store.state().messages().values().any(|m| {
                 m.sender_msg_id == msgid && m.body == "first line" && m.edited_at.is_some()
             })
         };
@@ -1049,7 +1052,7 @@ async fn call_commands(addr: SocketAddr, token: &str) -> Vec<Msg> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn call_answers_the_same_in_and_out_of_process_and_through_mimid_irc() {
     let called = |store: &mimid_agent_store::Store| {
-        store.state().messages.values().any(|m| {
+        store.state().messages().values().any(|m| {
             m.calls
                 .iter()
                 .any(|c| c.url == "https://meet.example/abc" && c.description == "standup")
@@ -1162,7 +1165,7 @@ async fn join_of_a_kicked_rooms_channel_rejoins_it_out_of_process() {
     let uri = alice
         .store
         .state()
-        .rooms
+        .rooms()
         .values()
         .next()
         .unwrap()
@@ -1206,7 +1209,7 @@ async fn join_of_a_kicked_rooms_channel_rejoins_it_out_of_process() {
     assert_eq!(online.params, [ALICE_NICK, BOB_MASK]);
     {
         let state = bob.store.state();
-        let rooms: Vec<_> = state.rooms.values().collect();
+        let rooms: Vec<_> = state.rooms().values().collect();
         assert_eq!(rooms.len(), 1, "no new room: {rooms:#?}");
         assert_eq!(rooms[0].uri, uri);
         assert_eq!(

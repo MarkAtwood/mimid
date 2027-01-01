@@ -91,7 +91,7 @@ async fn room_with_bob(agent: &mut Agent, name: &str, bob: &common::Running) -> 
     agent.invite(&room, BOB).await.unwrap();
     common::until_store("bob to join", &bob.store, |s| {
         s.state()
-            .rooms
+            .rooms()
             .values()
             .any(|r| r.uri == room && r.status == RoomStatus::Active)
     })
@@ -180,7 +180,7 @@ async fn identity_verify_accept_and_marked_lines_over_irc() {
     let verified = |store: &mimid_agent_store::Store| {
         store
             .state()
-            .people
+            .people()
             .values()
             .find(|p| p.user == ALICE)
             .and_then(|p| p.verified_scid.clone())
@@ -263,7 +263,7 @@ async fn identity_verify_accept_and_marked_lines_over_irc() {
     // A device by its fingerprint's first group.
     common::until_store("the basic device's record", &bob.store, |s| {
         s.state()
-            .clients
+            .clients()
             .values()
             .any(|c| c.user == ALICE && c.binding == mimid_agent_core::SenderBinding::Basic)
     })
@@ -405,7 +405,7 @@ async fn a_new_device_in_several_shared_rooms_is_one_service_notice() {
     let stored: Vec<bool> = {
         let state = bob.store.state();
         state
-            .messages
+            .messages()
             .values()
             .filter(|m| m.body == text)
             .map(|m| state.in_system_chat(m))
@@ -459,7 +459,7 @@ async fn an_unverified_devices_edit_reaction_and_retraction_are_marked() {
 
     let key = mimid_agent_core::fingerprint::client_id(a1.signature_public_key()).to_string();
     common::until_store("alice's first device's record", &bob.store, |s| {
-        s.state().clients.contains_key(&key)
+        s.state().clients().contains_key(&key)
     })
     .await;
     assert!(bob.store.verify_client(&key).await.unwrap());

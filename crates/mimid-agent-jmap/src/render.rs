@@ -889,28 +889,22 @@ mod tests {
             edited_at: ms("2026-11-20T01:45:03.069Z"),
         }];
         state.insert_message(m2);
-        state.bans.insert(
-            "B1".into(),
-            Ban {
-                key: "B1".into(),
-                room: "GONE".into(),
-                user: ALICE.into(),
-                banned_by: BOB.into(),
-                reason: Some("spam".into()),
-                expires_at: Some(ms("2030-01-01T00:00:00.000Z")),
-                ext: Default::default(),
-            },
-        );
-        state.read_positions.insert(
-            "C1".into(),
-            Position {
-                key: "C1".into(),
-                room: "R1".into(),
-                message: Some("M2".into()),
-                at: Some(ms("2026-11-20T01:47:00.1Z")),
-                ext: Default::default(),
-            },
-        );
+        state.insert_ban(Ban {
+            key: "B1".into(),
+            room: "GONE".into(),
+            user: ALICE.into(),
+            banned_by: BOB.into(),
+            reason: Some("spam".into()),
+            expires_at: Some(ms("2030-01-01T00:00:00.000Z")),
+            ext: Default::default(),
+        });
+        state.insert_read_position(Position {
+            key: "C1".into(),
+            room: "R1".into(),
+            message: Some("M2".into()),
+            at: Some(ms("2026-11-20T01:47:00.1Z")),
+            ext: Default::default(),
+        });
         state
     }
 
@@ -933,12 +927,12 @@ mod tests {
         for (type_name, object) in &objects {
             let id = object["id"].as_str().unwrap();
             let (rendered, back): (_, fn(_, &_) -> _) = match *type_name {
-                "ChatContact" => (render.person(&state.people[id]), laid_over::<ChatContact>),
-                "Chat" => (render.room(&state.rooms[id]), laid_over::<Chat>),
-                "ChatBan" => (render.ban(&state.bans[id]), laid_over::<ChatBan>),
-                "Message" => (render.message(&state.messages[id]), laid_over::<Message>),
+                "ChatContact" => (render.person(&state.people()[id]), laid_over::<ChatContact>),
+                "Chat" => (render.room(&state.rooms()[id]), laid_over::<Chat>),
+                "ChatBan" => (render.ban(&state.bans()[id]), laid_over::<ChatBan>),
+                "Message" => (render.message(&state.messages()[id]), laid_over::<Message>),
                 _ => (
-                    render.read_position(&state.read_positions[id]),
+                    render.read_position(&state.read_positions()[id]),
                     laid_over::<ReadPosition>,
                 ),
             };
@@ -960,10 +954,10 @@ mod tests {
         // rendering names none and ext["jmap"] keeps the object's; the
         // dates it holds are the same millisecond as the text kept beside
         // them.
-        let m1 = render.message(&state.messages["M1"]).unwrap();
+        let m1 = render.message(&state.messages()["M1"]).unwrap();
         assert_eq!(m1["senderId"], json!(UNKNOWN_ID));
         assert_eq!(not_rendered(&objects[2].1, &m1)["senderId"], json!("gone"));
-        let m2 = render.message(&state.messages["M2"]).unwrap();
+        let m2 = render.message(&state.messages()["M2"]).unwrap();
         assert!(
             not_rendered(&objects[3].1, &m2)
                 .get("editHistory")
@@ -985,7 +979,7 @@ mod tests {
             user: BOB,
         };
         let octets = mimid_agent_store::content::MAX_RECEIVED_TEXT_LEN as u64 + 1;
-        let mut record = state.messages["M2"].clone();
+        let mut record = state.messages()["M2"].clone();
         record.body = String::new();
         record.withheld = Some(octets);
         let rendered = render.message(&record).unwrap();
@@ -995,10 +989,11 @@ mod tests {
         assert_eq!(new["body"], "[message too long to show: 257 KiB]");
         assert_eq!(new[WITHHELD], json!(octets));
 
-        let ordinary = render.message(&state.messages["M2"]).unwrap();
+        let ordinary = render.message(&state.messages()["M2"]).unwrap();
         assert_eq!(ordinary["body"], "after");
         assert!(!ordinary.contains_key(WITHHELD), "{ordinary:?}");
-        let new = serde_json::to_value(render.new_message(&state.messages["M2"]).unwrap()).unwrap();
+        let new =
+            serde_json::to_value(render.new_message(&state.messages()["M2"]).unwrap()).unwrap();
         assert_eq!(new["body"], "after");
         assert!(!new.as_object().unwrap().contains_key(WITHHELD), "{new}");
     }
@@ -1017,7 +1012,7 @@ mod tests {
             account: &account,
             user: BOB,
         };
-        let mut record = state.messages["M2"].clone();
+        let mut record = state.messages()["M2"].clone();
         record.sender_client = Some("message-device".to_owned());
         record.sender_trust = Some(mimid_agent_store::record::SenderTrust::Verified);
         let reaction = |key: &str, sender_client: Option<&str>, sender_trust| {
@@ -1095,7 +1090,7 @@ mod tests {
     fn room_roles_show_a_recommended_name_only_where_its_authority_agrees() {
         const KICK: u16 = 0x000c;
         const SEND: u16 = 0x0100;
-        let mut room = records().rooms["R1"].clone();
+        let mut room = records().rooms()["R1"].clone();
         let roles: [(u32, &str, &[u16]); 8] = [
             (1, "banned", &[]),
             (2, "owner", &[KICK, SEND]),
@@ -1137,14 +1132,14 @@ mod tests {
     #[test]
     fn a_sub_room_that_is_not_a_call_is_a_chat() {
         let mut state = records();
-        let parent = state.rooms["R1"].uri.clone();
-        let mut sub = state.rooms["R1"].clone();
+        let parent = state.rooms()["R1"].uri.clone();
+        let mut sub = state.rooms()["R1"].clone();
         sub.key = "R2".into();
         sub.uri = "mimi://a.example/r/side".into();
         sub.name = Some("side".into());
         sub.parent = Some(parent.clone());
         state.insert_room(sub);
-        let mut call = state.rooms["R2"].clone();
+        let mut call = state.rooms()["R2"].clone();
         call.key = "R3".into();
         call.uri = "mimi://a.example/r/call".into();
         call.name = None;
@@ -1156,19 +1151,19 @@ mod tests {
             account: &account,
             user: BOB,
         };
-        assert!(!Render::is_call_room(&state.rooms["R2"]));
-        assert_eq!(render.new_call(&state.rooms["R2"]), None);
+        assert!(!Render::is_call_room(&state.rooms()["R2"]));
+        assert_eq!(render.new_call(&state.rooms()["R2"]), None);
         let at = UTCDate::from("2026-11-21T00:00:00.000Z");
-        let chat = serde_json::to_value(render.new_chat(&state.rooms["R2"], at)).unwrap();
+        let chat = serde_json::to_value(render.new_chat(&state.rooms()["R2"], at)).unwrap();
         assert_eq!(chat["name"], json!("side"));
         assert!(chat.get("roomId").is_none(), "{chat}");
         // The marked one is the call, under the same parent.
-        assert!(Render::is_call_room(&state.rooms["R3"]));
-        let vtc = render.new_call(&state.rooms["R3"]).expect("a VTCCall");
+        assert!(Render::is_call_room(&state.rooms()["R3"]));
+        let vtc = render.new_call(&state.rooms()["R3"]).expect("a VTCCall");
         assert_eq!(vtc["chatId"], json!("R1"), "{vtc}");
         // A call ends by leaving its room, which is how `VTCCall/set`'s
         // state "ended" and destroy are served (vtc_backend).
-        let mut ended = state.rooms["R3"].clone();
+        let mut ended = state.rooms()["R3"].clone();
         ended.status = mimid_agent_store::record::RoomStatus::Leaving;
         assert_eq!(render.new_call(&ended), None);
         ended.status = mimid_agent_store::record::RoomStatus::Left;
@@ -1185,7 +1180,7 @@ mod tests {
             account: &account,
             user: BOB,
         };
-        let chat = serde_json::to_value(render.new_chat(&state.rooms["R1"], at.clone())).unwrap();
+        let chat = serde_json::to_value(render.new_chat(&state.rooms()["R1"], at.clone())).unwrap();
         assert_eq!(
             chat,
             json!({"id": "R1", "kind": "group", "createdAt": at, "unreadCount": 0,
@@ -1196,29 +1191,31 @@ mod tests {
                    "members": [{"id": "P1", "role": "member", "joinedAt": at},
                                {"id": "bob", "role": "member", "joinedAt": at}]})
         );
-        let m1 = serde_json::to_value(render.new_message(&state.messages["M1"]).unwrap()).unwrap();
+        let m1 =
+            serde_json::to_value(render.new_message(&state.messages()["M1"]).unwrap()).unwrap();
         assert_eq!(m1["senderId"], json!(UNKNOWN_ID));
         assert_eq!(m1["body"], json!(""));
         assert_eq!(m1["deletedAt"], json!("2026-11-20T01:48:00Z"));
         assert_eq!(m1["sentAt"], json!("2026-11-20T01:45:00.499Z"));
         assert_eq!(m1["receivedAt"], json!("2026-11-20T01:45:00.937Z"));
-        let m2 = serde_json::to_value(render.new_message(&state.messages["M2"]).unwrap()).unwrap();
+        let m2 =
+            serde_json::to_value(render.new_message(&state.messages()["M2"]).unwrap()).unwrap();
         assert_eq!(m2["senderId"], json!("bob"));
         assert_eq!(m2["body"], json!("after"));
         assert_eq!(m2["editHistory"][0]["body"], json!("before"));
-        let ban = serde_json::to_value(render.new_ban(&state.bans["B1"], at.clone())).unwrap();
+        let ban = serde_json::to_value(render.new_ban(&state.bans()["B1"], at.clone())).unwrap();
         assert_eq!(
             ban,
             json!({"id": "B1", "chatId": "GONE", "userId": "P1", "bannedBy": "bob",
                    "createdAt": at, "reason": "spam", "expiresAt": "2030-01-01T00:00:00Z"})
         );
-        state.rooms.get_mut("R1").unwrap().status = RoomStatus::Leaving;
+        state.room_mut("R1").unwrap().status = RoomStatus::Leaving;
         let render = Render {
             state: &state,
             account: &account,
             user: BOB,
         };
-        let left = render.new_chat(&state.rooms["R1"], at);
+        let left = render.new_chat(&state.rooms()["R1"], at);
         let ids: Vec<_> = left.members.unwrap().into_iter().map(|m| m.id).collect();
         assert_eq!(ids, [Id::from("P1")]);
     }
