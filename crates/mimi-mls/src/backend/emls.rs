@@ -1006,6 +1006,75 @@ pub mod view {
             PublicTree::from_message(&decoded).expect("a complete tree")
         }
 
+        /// A ratchet tree of a leaf, a blank and a parent is the same
+        /// bytes for emls and for OpenMLS, in both directions.
+        ///
+        /// The blank is the point: a blank node is the null optional,
+        /// one zero byte, and getting its presence flag wrong would
+        /// shift every node after it while still decoding.
+        ///
+        /// Moved here from mimid's own `RatchetTree`, which emls's
+        /// replaced (bead mimid-xhtb.11.6.3). The oracle is what gives
+        /// the test its value, so it outlives the type it was written
+        /// for.
+        #[test]
+        fn a_ratchet_tree_is_the_same_bytes_as_openmls_reads() {
+            let tree = RatchetTree(vec![
+                Some(Node::Leaf(Box::new(leaf_node(
+                    1,
+                    basic(b"alice"),
+                    &[],
+                    Vec::new(),
+                )))),
+                None,
+                Some(Node::Parent(Box::new(::emls::messages::ParentNode {
+                    encryption_key: vec![9; 32],
+                    parent_hash: vec![8; 32],
+                    unmerged_leaves: vec![::emls::tree::LeafIndex(0), ::emls::tree::LeafIndex(2)],
+                }))),
+            ]);
+            let mine = tree.to_bytes().expect("encode");
+
+            let theirs = openmls::treesync::RatchetTreeIn::tls_deserialize_exact(&mine)
+                .expect("OpenMLS reads the tree emls wrote");
+            assert_eq!(
+                tls_codec::Serialize::tls_serialize_detached(&theirs).expect("re-encode"),
+                mine,
+                "and writes the same bytes back"
+            );
+            let back: RatchetTree = decode_exact(&mine).expect("and emls reads its own");
+            assert_eq!(back, tree);
+        }
+
+        /// RFC 9420 §8.1: `NodeType` is `reserved(0)`, `leaf(1)`,
+        /// `parent(2)`. It governs a `select`, so anything else is
+        /// refused rather than skipped.
+        #[test]
+        fn a_node_type_outside_the_select_is_refused() {
+            let parent = ::emls::messages::ParentNode {
+                encryption_key: vec![9; 32],
+                parent_hash: vec![8; 32],
+                unmerged_leaves: Vec::new(),
+            };
+            let good = RatchetTree(vec![Some(Node::Parent(Box::new(parent.clone())))])
+                .to_bytes()
+                .expect("encode");
+
+            // The parent's body runs to the end, and `node_type` is the
+            // byte before it.
+            let type_at = good.len() - parent.to_bytes().expect("encode").len() - 1;
+            assert_eq!(good[type_at], 2, "the parent node_type sits here");
+
+            for bad in [0u8, 3, 255] {
+                let mut encoded = good.clone();
+                encoded[type_at] = bad;
+                assert!(
+                    decode_exact::<RatchetTree>(&encoded).is_err(),
+                    "node_type {bad} must be refused"
+                );
+            }
+        }
+
         /// A leaf's view answers every question from the leaf it was
         /// built from.
         #[test]

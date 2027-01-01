@@ -4,8 +4,8 @@ use std::io::Read;
 
 use tls_codec::{Deserialize, Serialize, VLBytes};
 
-use super::rfc9420::spec;
-use super::{Recorder, decode_canonical, impl_encoding_from_bytes};
+use super::rfc9420::GroupInfoExtensions;
+use super::{Recorder, decode_emls, impl_encoding_from_bytes};
 
 /// ratchet-tree-options-02 §3: `RatchetTreeRepresentation`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -138,7 +138,7 @@ impl Deserialize for RatchetTreeOption {
             // RFC 9420 §12.4.3.3 ratchet_tree type (-01 wrote `Node`;
             // decision mimid-1wgh.4.29).
             RatchetTreeRepresentation::Full => {
-                decode_canonical::<spec::RatchetTree, _>(&mut recorder)?.1
+                decode_emls::<::emls::messages::RatchetTree, _>(&mut recorder)?.1
             }
             RatchetTreeRepresentation::HttpsUrl => {
                 VLBytes::tls_deserialize(&mut recorder)?.as_slice().to_vec()
@@ -259,16 +259,24 @@ impl Deserialize for PartialGroupInfo {
         let ratchet_tree_presence =
             RatchetTreePresence::try_from(u8::tls_deserialize(&mut recorder)?)?;
         let (extensions, group_info_extensions) =
-            decode_canonical::<spec::GroupInfoExtensions, _>(&mut recorder)?;
+            decode_emls::<::emls::messages::Extensions, _>(&mut recorder)?;
+        // RFC 9420 §13.1 -- no duplicate type, no type the RFC does not
+        // allow in a GroupInfo, and a well formed known extension -- is
+        // checked by decoding the list again through the type that owns
+        // those rules. emls reads an extension's body as opaque bytes
+        // and its Extensions::decode is a plain vector decode, so
+        // decoding the list through emls checks none of them; the two
+        // checks emls does offer, has_duplicates and types, do not
+        // cover the third, and its own §13.1 checks are pub(crate).
+        GroupInfoExtensions::tls_deserialize_exact(&group_info_extensions)?;
         // ratchet-tree-options-02 §4 defines the list as the GroupInfo extensions "omitting
         // any ratchet_tree extension"; this reads that as forbidding one
         // (decision mimid-1wgh.4.30). RFC 9420 §13.1 allows a
         // ratchet_tree in a GroupInfo, so the refusal belongs here and
         // not in the shared decoder, which keeps the rest of §13.1.
         if extensions
-            .0
-            .iter()
-            .any(|extension| extension.extension_type == spec::extension_type::RATCHET_TREE)
+            .types()
+            .any(|ty| ty == ::emls::messages::ExtensionType::RATCHET_TREE)
         {
             return Err(tls_codec::Error::DecodingError(
                 "PartialGroupInfo carries a ratchet_tree extension".to_owned(),

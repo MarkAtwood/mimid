@@ -154,109 +154,6 @@ pub(crate) struct Extension {
     pub(crate) extension_data: VLBytes,
 }
 
-/// RFC 9420 §13.1's extension types, by the messages its table says
-/// each may appear in. `GI` is a GroupInfo's `extensions`.
-///
-/// Only the five RFC 9420 registers are named. A type outside them is
-/// unrecognized here, whatever another draft calls it, and §13.1 has a
-/// client "ignore all unrecognized extensions in the extensions field",
-/// so it is kept as received.
-pub(crate) mod extension_type {
-    /// `application_id(0x0001)`: LN only.
-    pub(crate) const APPLICATION_ID: u16 = 0x0001;
-    /// `ratchet_tree(0x0002)`: GI.
-    pub(crate) const RATCHET_TREE: u16 = 0x0002;
-    /// `required_capabilities(0x0003)`: GC only.
-    pub(crate) const REQUIRED_CAPABILITIES: u16 = 0x0003;
-    /// `external_pub(0x0004)`: GI.
-    pub(crate) const EXTERNAL_PUB: u16 = 0x0004;
-    /// `external_senders(0x0005)`: GC only.
-    pub(crate) const EXTERNAL_SENDERS: u16 = 0x0005;
-}
-
-/// A GroupInfo's `Extension extensions<V>`, decoded under RFC 9420
-/// §13.1 (decision mimid-1wgh.394).
-///
-/// The RFC separates three cases that are easy to collapse into one,
-/// and this type keeps them apart:
-///
-/// * An **unrecognized** type is kept as received and re-encodes byte
-///   for byte. §12.4.3.1 says "unknown extensions in
-///   GroupInfo.extensions MUST be ignored" and §13.1 repeats it. GREASE
-///   (§13.5), whose `extension_data` "MAY have any contents selected by
-///   the sender", arrives here.
-/// * A **recognized** type whose §13.1 row does not list GI is refused.
-///   `application_id` is LN only; `required_capabilities` and
-///   `external_senders` are GC only. MUST-ignore is scoped to
-///   unrecognized types, so one of these in a GroupInfo is a protocol
-///   violation, and a parse-time check fails closed.
-/// * A **duplicate** type is refused: §13.1 says a list of extensions
-///   "MUST NOT have more than one extension of any given type".
-///
-/// `external_pub` is the one recognized GroupInfo extension whose body
-/// this parses, and it parses it strictly: §12.4.3.3 gives the body as
-/// one `HPKEPublicKey external_pub`, itself an `opaque<V>`, so a body
-/// that is not exactly that is refused.
-///
-/// `ratchet_tree` is **allowed** here, because §13.1 allows it in a
-/// GroupInfo. ratchet-tree-options-02 §4 forbids it in a
-/// `PartialGroupInfo` in particular (decision mimid-1wgh.4.30), and
-/// that refusal stays with `PartialGroupInfo`, which is the type the
-/// rule is about.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GroupInfoExtensions(pub(crate) Vec<Extension>);
-
-impl tls_codec::Deserialize for GroupInfoExtensions {
-    fn tls_deserialize<R: std::io::Read>(bytes: &mut R) -> Result<Self, tls_codec::Error> {
-        let extensions = Vec::<Extension>::tls_deserialize(bytes)?;
-        let mut seen: Vec<u16> = Vec::with_capacity(extensions.len());
-        for extension in &extensions {
-            let extension_type = extension.extension_type;
-            if seen.contains(&extension_type) {
-                return Err(tls_codec::Error::DecodingError(format!(
-                    "duplicate extension type {extension_type:#06x} in a GroupInfo"
-                )));
-            }
-            seen.push(extension_type);
-            match extension_type {
-                extension_type::APPLICATION_ID
-                | extension_type::REQUIRED_CAPABILITIES
-                | extension_type::EXTERNAL_SENDERS => {
-                    return Err(tls_codec::Error::DecodingError(format!(
-                        "extension type {extension_type:#06x} may not appear in a GroupInfo \
-                         (RFC 9420 §13.1)"
-                    )));
-                }
-                extension_type::EXTERNAL_PUB => {
-                    VLBytes::tls_deserialize_exact(extension.extension_data.as_slice()).map_err(
-                        |_| {
-                            tls_codec::Error::DecodingError(
-                                "external_pub is not one HPKEPublicKey opaque<V>".to_owned(),
-                            )
-                        },
-                    )?;
-                }
-                // ratchet_tree, which §13.1 allows in a GroupInfo, and
-                // every unrecognized type, including GREASE.
-                _ => {}
-            }
-        }
-        Ok(Self(extensions))
-    }
-}
-
-impl tls_codec::Size for GroupInfoExtensions {
-    fn tls_serialized_len(&self) -> usize {
-        self.0.tls_serialized_len()
-    }
-}
-
-impl tls_codec::Serialize for GroupInfoExtensions {
-    fn tls_serialize<W: std::io::Write>(&self, writer: &mut W) -> Result<usize, tls_codec::Error> {
-        self.0.tls_serialize(writer)
-    }
-}
-
 /// RFC 9420 §7.2: the `select` on `LeafNode.leaf_node_source`, with the
 /// `LeafNodeSource` enum that chooses it.
 ///
@@ -399,46 +296,6 @@ pub(crate) struct ParentNode {
     /// `uint32 unmerged_leaves<V>`, the leaf indices.
     pub(crate) unmerged_leaves: Vec<u32>,
 }
-
-/// RFC 9420 §12.4.3.3:
-///
-/// ```text
-/// struct {
-///     NodeType node_type;
-///     select (Node.node_type) {
-///         case leaf:   LeafNode leaf_node;
-///         case parent: ParentNode parent_node;
-///     };
-/// } Node;
-/// ```
-///
-/// `NodeType` (§8.1) is `reserved(0)`, `leaf(1)`, `parent(2)`. Like
-/// [`LeafNodeSource`] this is a real enum rather than an integer,
-/// because it governs a `select`: a reader that does not know the value
-/// cannot find the end of the node, so `reserved(0)` and anything above
-/// `parent(2)` are refused.
-#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserialize, TlsSize)]
-#[repr(u8)]
-pub(crate) enum Node {
-    /// `case leaf: LeafNode leaf_node`.
-    ///
-    /// Boxed only because a LeafNode dwarfs a ParentNode and every
-    /// blank node would otherwise carry that size; `Box` is transparent
-    /// to the codec, and OpenMLS's `NodeIn` boxes the same variant.
-    #[tls_codec(discriminant = 1)]
-    Leaf(Box<LeafNode>),
-    /// `case parent: ParentNode parent_node`.
-    Parent(ParentNode),
-}
-
-/// RFC 9420 §12.4.3.3: `optional<Node> ratchet_tree<V>`, the body of a
-/// `ratchet_tree` extension.
-///
-/// A `None` entry is the null optional, which is a blank node. The
-/// vector is taken as it comes: RFC 9420 puts the tree's shape rules in
-/// §7.8 and the node checks in §12.4.3.3, which run against a group and
-/// a cipher suite, not against these bytes.
-pub(crate) type RatchetTree = Vec<Option<Node>>;
 
 /// mls-extensions-11 §5:
 ///
@@ -879,38 +736,6 @@ mod tests {
         assert!(KeyPackage::tls_deserialize_exact(&trailing).is_err());
     }
 
-    /// A ratchet tree of a leaf, a blank and a parent is the same bytes
-    /// for mimid and for OpenMLS, in both directions.
-    ///
-    /// The blank is the point: a blank node is the null optional, one
-    /// zero byte, and getting its presence flag wrong would shift every
-    /// node after it while still decoding.
-    #[test]
-    fn a_ratchet_tree_is_the_same_bytes_as_openmls_reads() {
-        let tree: RatchetTree = vec![
-            Some(Node::Leaf(Box::new(leaf_node(LeafNodeSource::Update)))),
-            None,
-            Some(Node::Parent(ParentNode {
-                encryption_key: vec![9; 32].into(),
-                parent_hash: vec![8; 32].into(),
-                unmerged_leaves: vec![0, 2],
-            })),
-        ];
-        let mine = tree.tls_serialize_detached().expect("encode");
-
-        let theirs = openmls::treesync::RatchetTreeIn::tls_deserialize_exact(&mine)
-            .expect("OpenMLS reads the tree mimid wrote");
-        assert_eq!(
-            theirs.tls_serialize_detached().expect("re-encode"),
-            mine,
-            "and writes the same bytes back"
-        );
-        assert_eq!(
-            RatchetTree::tls_deserialize_exact(&mine).expect("and mimid reads its own"),
-            tree
-        );
-    }
-
     /// A `ParentNode` is the three fields RFC 9420 §7.1 names, in that
     /// order and at those widths, against bytes written out by hand.
     ///
@@ -951,35 +776,6 @@ mod tests {
             parent,
             "and reading those bytes gives the fields back"
         );
-    }
-
-    /// RFC 9420 §8.1: `NodeType` is `reserved(0)`, `leaf(1)`,
-    /// `parent(2)`. It governs a `select`, so anything else is refused
-    /// rather than skipped.
-    #[test]
-    fn a_node_type_outside_the_select_is_refused() {
-        let parent = ParentNode {
-            encryption_key: vec![9; 32].into(),
-            parent_hash: vec![8; 32].into(),
-            unmerged_leaves: Vec::new(),
-        };
-        let good = vec![Some(Node::Parent(parent.clone()))]
-            .tls_serialize_detached()
-            .expect("encode");
-
-        // The parent's body runs to the end, and `node_type` is the
-        // byte before it.
-        let type_at = good.len() - parent.tls_serialized_len() - 1;
-        assert_eq!(good[type_at], 2, "the parent node_type sits here");
-
-        for bad in [0u8, 3, 255] {
-            let mut encoded = good.clone();
-            encoded[type_at] = bad;
-            assert!(
-                RatchetTree::tls_deserialize_exact(&encoded).is_err(),
-                "node_type {bad} must be refused"
-            );
-        }
     }
 
     /// mimid's `ComponentsList` is the same bytes as OpenMLS's, which
