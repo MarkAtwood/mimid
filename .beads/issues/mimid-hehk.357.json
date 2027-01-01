@@ -1,0 +1,28 @@
+{
+  "id": "mimid-hehk.357",
+  "title": "mimid-test-rules checked the tree it found, not the workspace, and dropped every sleep under tests/",
+  "description": "Two defects, the second found while fixing the first.\n\n1. THE ENUMERATION DESCRIBED THE TREE, NOT THE WORKSPACE\n\nAll three rule tests found crates with\n`fs::read_dir(root.join(\"crates\"))`. The workspace's members key is\n`[\"crates/*\"]`, so all three were right by coincidence rather than by\nconstruction. A member added anywhere else would have been skipped by\nevery rule in silence: a crate published with no NOTICE, a fixture\nwith no hash, a sleep with no marker, and a green run either way.\n\npublishable.rs is the one that matters most. It exists because eight\nmimid crates published twice with a bare Cargo.toml while their\nmetadata asserted Apache-2.0, whose section 4(d) requires the NOTICE\nto travel with a redistribution. A silent skip there is the defect it\nwas written to catch.\n\nFound 2026-12-31 after the emls repository found the same coincidence\nin its own licence gate and fixed it with `cargo metadata`. mimid\ncannot copy that: AGENTS.md forbids this crate from depending on any\ncrate or building or running the code it reads, and its rustdoc\npromises std alone, offline.\n\nFIXED with a shared helper in the lib, `workspace_root` and\n`member_crates`, which read the root manifest's members key and\nresolve it. A pattern it cannot resolve, or an `exclude` key it does\nnot apply, is a panic and never a skip: the failure has to be louder\nthan the bug it replaces. Three copies of `root()` went with it.\n\n2. EVERY SLEEP UNDER A CRATE'S tests/ WAS SCANNED AND THROWN AWAY\n\nworkspace.rs collects `scanned.unmarked` in one place: the loop over\n`src/` files. The loop over whole-file test code -- every file under\nevery crate's `tests/`, which is where nearly all test code lives --\nscanned each file and used only its test-module declarations.\n\nSo AGENTS.md's headline rule, no sleep in test code without\n`// clock is the event: \u003cwhy\u003e`, has never been enforced where the test\ncode is. Only a test item inside `src/` was checked.\n\nFound by the mutation check on defect 1: a probe crate outside\n`crates/` with an unmarked `std::thread::sleep` in its `tests/` made\npublishable and provenance fail, as intended, and the sleep rule pass.\n\nFIXED by collecting the unmarked sleeps in that loop too.\n\nTHE TREE WAS ALREADY CLEAN. With the rule working, all 23 tests pass:\n15 marked sleeps under `crates/*/tests/` that were being scanned and\ndiscarded are now genuinely checked and genuinely marked, and the only\nunmarked match is the assertion's own message string, which the\nscanner blanks with the other string literals. People kept a rule\nnothing was checking.\n\nMUTATION-CHECKED, which is the point of both: a check that has quietly\nstopped firing looks identical to a green run. A real crate outside\n`crates/` was added as a member; publishable named its three missing\nfiles and its missing repository, provenance named its unhashed\nfixture, and after the fix the sleep rule named its unmarked sleep.\n",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2027-01-01T04:18:44.894445293Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2027-01-01T04:19:40.725340752Z",
+  "closed_at": "2027-01-01T04:19:40.725340752Z",
+  "close_reason": "Closed",
+  "labels": [
+    "logging",
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.357",
+      "depends_on_id": "mimid-hehk",
+      "type": "parent-child",
+      "created_at": "2027-01-01T04:18:44.990899652Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}

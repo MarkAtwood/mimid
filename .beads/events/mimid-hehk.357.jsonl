@@ -1,0 +1,4 @@
+{"id":"01a2cf78-b822-78d8-8a9d-db15e25526ca","issue_id":"mimid-hehk.357","event_type":"created","actor":"claude-code/6ef004e3","old_value":"","new_value":"","created_at":"2027-01-01T04:18:44.898580472Z"}
+{"id":"01a2cf78-b826-7aae-98e7-e4e2af276879","issue_id":"mimid-hehk.357","event_type":"label_added","actor":"claude-code/6ef004e3","comment":"Added label: logging","created_at":"2027-01-01T04:18:44.902700428Z"}
+{"id":"01a2cf78-b82a-7885-934f-55df74ee1cb6","issue_id":"mimid-hehk.357","event_type":"label_added","actor":"claude-code/6ef004e3","comment":"Added label: review","created_at":"2027-01-01T04:18:44.906558711Z"}
+{"id":"01a2cf79-923c-7728-bb9e-69eb509807c1","issue_id":"mimid-hehk.357","event_type":"closed","actor":"claude-code/6ef004e3","old_value":"","new_value":"Closed","created_at":"2027-01-01T04:19:40.732470226Z"}
