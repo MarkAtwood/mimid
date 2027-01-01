@@ -850,9 +850,9 @@ dependencies = [
 
 [[package]]
 name = "emls"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8158933566c6065002db8493b9543aa8e720bef6f250f8b32e0d222c3180e0e8"
+checksum = "e4aa72f36c5bc3fb271c5de9be6e094ca03e6043b63186c6680238de7d0ef056"
 dependencies = [
  "emls-codec",
  "emls-crypto",
@@ -862,9 +862,9 @@ dependencies = [
 
 [[package]]
 name = "emls-codec"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e47617894c3d80504df0024202ce7856b09f263adaca16913f0f314610641d3"
+checksum = "abd13368df3b583a456dcc56fd7d4091a7874d94adeffd108f604f82755d1a12"
 dependencies = [
  "emls-codec-derive",
  "thiserror",
@@ -872,9 +872,9 @@ dependencies = [
 
 [[package]]
 name = "emls-codec-derive"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54baee793492197708a9b05328efd5e3e04336003080b52c79049c7662b03a18"
+checksum = "3f92a86b5d16f674fba2ba7dc3d487c2ca010e26642566db4ab86f145de064bc"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -883,9 +883,9 @@ dependencies = [
 
 [[package]]
 name = "emls-crypto"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d99c850f9584dedc45b47cea3b49afa83f5afbf4aaf1c2f10f29ed7712518585"
+checksum = "fc163d799640ce7f1ede50f7453a1b70d75f6f2fd181948934293e2456a12c1c"
 dependencies = [
  "emls-codec",
  "subtle",
@@ -895,9 +895,9 @@ dependencies = [
 
 [[package]]
 name = "emls-extensions"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4da37af2cd0ee480d411026fdf4819b2cfb19de004fe04aa8e89139ab644dae7"
+checksum = "b2cfe32382971909f1f7a590cc02b7e337b38b9c2d177beff2efedf854a4a3d7"
 dependencies = [
  "emls",
  "emls-codec",
