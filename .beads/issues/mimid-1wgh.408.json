@@ -1,0 +1,23 @@
+{
+  "id": "mimid-1wgh.408",
+  "title": "A push that fails is one INFO event with a cause, not a level to alert on",
+  "description": "DECISION, Mark, 2026-12-31, on bead mimid-hehk.211.2: \"info with a\ncause field and a metric\".\n\nA push that does not reach its subscriber is ONE event,\n`agent_push_failed`, at INFO, with `front_end` and `cause` fields. The\naggregate is `mimid.refusals`, which counts every one including the\nlines the rate-limit window suppresses.\n\nWHAT IT REPLACES. Six event names across the two front ends:\nagent_jmap_push_refused (WARN), agent_jmap_push_unreachable (WARN),\nagent_jmap_push_failed (WARN), agent_irc_push_failed (INFO AND WARN,\ncovering five causes), agent_irc_push_refused (INFO), and the two\n*_push_gone names, which become `agent_push_gone`. Two Refusal\nvariants, AgentPushFailed and AgentPushGone, replace five.\n\ncause values: \"encrypt\", \"refused\", \"unreachable\",\n\"subscription-read\", \"subscription-write\".\n\nWHY INFO AND NOT WARN. A subscriber controls its own endpoint, so\nthese are unbounded and routine: a flat phone produces them. WARN is\nwhat an operator alerts on, and an alert that fires because one user's\ndevice is off is an alert that gets turned off. The operational fact\nworth watching is the RATE, which is what the counter is for. This is\nthe logging rule that aggregate-only information belongs in a metric\nrather than in a level.\n\nWHY ONE NAME. Two front ends reporting one fact under two names at two\nlevels meant an operator alerting on WARN saw the JMAP half and missed\nthe IRC half entirely. One name, one query.\n\nWHAT IT COSTS, and this is the part to know before reading a log. The\ncauses SHARE one rate-limit window, because the window belongs to the\nevent and there is now one event. So a storm of \"refused\" suppresses\nthe \"unreachable\" lines beside it: the count in `mimid.refusals` is\nstill right, and `suppressed` on the line that is written still says\nhow many were dropped, but the log will not show you every cause that\noccurred during the storm.\n\nThat was already true inside mimid-agent-irc, whose one\nAgentIrcPushFailed window covered all five of its causes; this extends\nit across both front ends. It is a deliberate trade and the test\n`push_failures_are_one_line_per_window_across_causes` pins it, so it\nis a property rather than an accident. If cause-level visibility\nduring a storm is ever wanted, the answer is a counter labelled by\ncause, in the shape of mimid-telemetry's peer_deviation, and not a\nwindow per cause.\n\nNOT CHANGED: the nine other agent_jmap_push_* names. They are distinct\nconditions (a key unusable, a payload too large, state unreadable),\nnot the same fact under different spellings.\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2027-01-01T02:16:42.09352196Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2027-01-01T02:16:48.842800976Z",
+  "closed_at": "2027-01-01T02:16:48.842800611Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.408",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2027-01-01T02:16:42.156420385Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}

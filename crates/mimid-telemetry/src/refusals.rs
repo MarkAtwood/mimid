@@ -222,26 +222,22 @@ pub enum Refusal {
     /// validate, once per leaf checked (`x509`). A room member decides
     /// how many (bead mimid-hehk.199).
     X509CertificateUnverified,
-    /// mimid-agent-jmap: a push service's refusal of a push, once per
-    /// push (`push_deliver`). The push service decides how many (bead
+    /// Either front end: a push that did not reach its subscriber,
+    /// once per failure (`push_deliver`, `webpush`). Why it failed is
+    /// the line's `cause`, and which front end sent it its
+    /// `front_end`; both front ends share this one window, because a
+    /// push that is failing is one operational fact however many
+    /// surfaces report it (bead mimid-hehk.211.2). The push service,
+    /// and the subscriptions' state, decide how many (bead
     /// mimid-hehk.199).
-    AgentJmapPushRefused,
-    /// mimid-agent-jmap: a push service that could not be reached, once
-    /// per push (`push_deliver`). The push service decides how many
-    /// (bead mimid-hehk.199).
-    AgentJmapPushUnreachable,
-    /// mimid-agent-irc: a push that failed, once per failure
-    /// (`webpush`). The push service, and the subscriptions' state,
-    /// decide how many (bead mimid-hehk.199).
-    AgentIrcPushFailed,
-    /// mimid-agent-irc: a push subscription gone, once per push
-    /// (`webpush`). The push service decides how many (bead
+    AgentPushFailed,
+    /// Either front end: a push subscription its service says is gone
+    /// for good, once per push (`push_deliver`, `webpush`). Not a
+    /// failure: RFC 8030 §7 makes 404 and 410 the subscriber's way of
+    /// saying stop, and the subscription is dropped (bead
+    /// mimid-hehk.211.2). The push service decides how many (bead
     /// mimid-hehk.199).
-    AgentIrcPushGone,
-    /// mimid-agent-irc: a push service's refusal of a push, once per
-    /// push (`webpush`). The push service decides how many (bead
-    /// mimid-hehk.199).
-    AgentIrcPushRefused,
+    AgentPushGone,
     /// mimid-agent: a record left out of a front-end answer, or sent as
     /// its stub, because its image fits no frame, once per record
     /// (`frontend_socket::request`). A peer decides how many (bead
@@ -251,7 +247,7 @@ pub enum Refusal {
 
 impl Refusal {
     /// Every refusal, in the order their counts are observed.
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 39] = [
         Self::AgentMessageDiscarded,
         Self::AgentSyncProblem,
         Self::AgentJmapPushTooLarge,
@@ -288,11 +284,8 @@ impl Refusal {
         Self::FrontendSocketRefused,
         Self::RoomGapFound,
         Self::X509CertificateUnverified,
-        Self::AgentJmapPushRefused,
-        Self::AgentJmapPushUnreachable,
-        Self::AgentIrcPushFailed,
-        Self::AgentIrcPushGone,
-        Self::AgentIrcPushRefused,
+        Self::AgentPushFailed,
+        Self::AgentPushGone,
         Self::FrontendRecordTooLarge,
     ];
 
@@ -337,11 +330,8 @@ impl Refusal {
             Self::FrontendSocketRefused => "frontend_socket_refused",
             Self::RoomGapFound => "room_gap_found",
             Self::X509CertificateUnverified => "x509_certificate_unverified",
-            Self::AgentJmapPushRefused => "agent_jmap_push_refused",
-            Self::AgentJmapPushUnreachable => "agent_jmap_push_unreachable",
-            Self::AgentIrcPushFailed => "agent_irc_push_failed",
-            Self::AgentIrcPushGone => "agent_irc_push_gone",
-            Self::AgentIrcPushRefused => "agent_irc_push_refused",
+            Self::AgentPushFailed => "agent_push_failed",
+            Self::AgentPushGone => "agent_push_gone",
             Self::FrontendRecordTooLarge => "frontend_record_too_large",
         }
     }
@@ -612,14 +602,8 @@ mod tests {
                 Refusal::X509CertificateUnverified,
                 "x509_certificate_unverified",
             ),
-            (Refusal::AgentJmapPushRefused, "agent_jmap_push_refused"),
-            (
-                Refusal::AgentJmapPushUnreachable,
-                "agent_jmap_push_unreachable",
-            ),
-            (Refusal::AgentIrcPushFailed, "agent_irc_push_failed"),
-            (Refusal::AgentIrcPushGone, "agent_irc_push_gone"),
-            (Refusal::AgentIrcPushRefused, "agent_irc_push_refused"),
+            (Refusal::AgentPushFailed, "agent_push_failed"),
+            (Refusal::AgentPushGone, "agent_push_gone"),
             (Refusal::FrontendRecordTooLarge, "frontend_record_too_large"),
         ] {
             assert_eq!(refusal.event(), name);
@@ -645,11 +629,8 @@ mod tests {
             Refusal::FrontendSocketRefused,
             Refusal::RoomGapFound,
             Refusal::X509CertificateUnverified,
-            Refusal::AgentJmapPushRefused,
-            Refusal::AgentJmapPushUnreachable,
-            Refusal::AgentIrcPushFailed,
-            Refusal::AgentIrcPushGone,
-            Refusal::AgentIrcPushRefused,
+            Refusal::AgentPushFailed,
+            Refusal::AgentPushGone,
             Refusal::FrontendRecordTooLarge,
         ] {
             let counted = refusal.counted();

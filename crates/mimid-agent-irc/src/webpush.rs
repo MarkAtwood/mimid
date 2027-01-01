@@ -149,40 +149,43 @@ pub enum WebPushError {
     Client(#[source] reqwest::Error),
 }
 
+/// The `agent_push_failed` line: a push that did not reach its
+/// subscriber, whatever stopped it. `cause` is which step failed, and
+/// is what an operator groups by; the message says it in words.
+///
+/// INFO, not WARN, and one name for every cause (decision
+/// mimid-1wgh.408, bead mimid-hehk.211.2). A subscriber controls its
+/// own endpoint, so these are unbounded and routine -- a flat phone
+/// makes them -- and a level that pages someone for one of them is
+/// wrong. The aggregate is `mimid.refusals`, which counts every one
+/// including the lines the window suppresses.
+///
 /// One window per push event, not one per subscription: a user can
 /// register many subscriptions, and a window each would multiply the
-/// lines by however many they register. The line that is written names
-/// its host, and `mimid.refusals` counts every one (bead
-/// mimid-hehk.199).
-fn push_failed_info(host: &str, error: &(dyn std::error::Error + 'static), message: &'static str) {
-    if let Some(suppressed) = Refusal::AgentIrcPushFailed.count() {
-        tracing::info!(
-            name: "agent_irc_push_failed",
-            host = %host,
-            error,
-            suppressed,
-            "{message}"
-        );
-    }
-}
-
-/// [`push_failed_info`] at WARN, with `host` when the failure has one.
-fn push_failed_warn(
+/// lines by however many they register. JMAP shares this window, since
+/// a push that is failing is one fact however many front ends see it.
+fn push_failed(
+    cause: &'static str,
     host: Option<&str>,
     error: &(dyn std::error::Error + 'static),
     message: &'static str,
 ) {
-    if let Some(suppressed) = Refusal::AgentIrcPushFailed.count() {
+    mimid_telemetry::push::failed(FRONT_END, cause);
+    if let Some(suppressed) = Refusal::AgentPushFailed.count() {
         match host {
-            Some(host) => tracing::warn!(
-                name: "agent_irc_push_failed",
+            Some(host) => tracing::info!(
+                name: "agent_push_failed",
+                front_end = FRONT_END,
+                cause,
                 host = %host,
                 error,
                 suppressed,
                 "{message}"
             ),
-            None => tracing::warn!(
-                name: "agent_irc_push_failed",
+            None => tracing::info!(
+                name: "agent_push_failed",
+                front_end = FRONT_END,
+                cause,
                 error,
                 suppressed,
                 "{message}"
@@ -191,11 +194,14 @@ fn push_failed_warn(
     }
 }
 
-/// The `agent_irc_push_gone` line, rate limited as [`push_failed_info`].
+/// The `agent_push_gone` line, rate limited as [`push_failed`]. Not a
+/// failure: RFC 8030 §7 makes 404 and 410 the subscriber's way of
+/// saying stop, so the subscription is dropped and nothing is wrong.
 fn push_gone(host: &str, status: u16) {
-    if let Some(suppressed) = Refusal::AgentIrcPushGone.count() {
+    if let Some(suppressed) = Refusal::AgentPushGone.count() {
         tracing::info!(
-            name: "agent_irc_push_gone",
+            name: "agent_push_gone",
+            front_end = FRONT_END,
             host = %host,
             status,
             suppressed,
@@ -204,12 +210,16 @@ fn push_gone(host: &str, status: u16) {
     }
 }
 
-/// The `agent_irc_push_refused` line, rate limited as
-/// [`push_failed_info`].
+/// A push service's refusal, as [`push_failed`] with `cause` of
+/// `"refused"`: it carries a status rather than an error, which is why
+/// it is written out here instead of calling that function.
 fn push_refused(host: &str, status: u16) {
-    if let Some(suppressed) = Refusal::AgentIrcPushRefused.count() {
+    mimid_telemetry::push::failed(FRONT_END, "refused");
+    if let Some(suppressed) = Refusal::AgentPushFailed.count() {
         tracing::info!(
-            name: "agent_irc_push_refused",
+            name: "agent_push_failed",
+            front_end = FRONT_END,
+            cause = "refused",
             host = %host,
             status,
             suppressed,
@@ -271,7 +281,7 @@ impl WebPush {
         let body = match push_crypto::encrypt(line.as_bytes(), &keys, PAD_TO) {
             Ok(body) => body,
             Err(error) => {
-                push_failed_warn(Some(&host), &error, "a push was not encrypted");
+                push_failed("encrypt", Some(&host), &error, "a push was not encrypted");
                 return;
             }
         };
@@ -303,7 +313,8 @@ impl WebPush {
                     .unregister(FRONT_END, &subscription.endpoint)
                     .await
                 {
-                    push_failed_warn(
+                    push_failed(
+                        "subscription-write",
                         None,
                         &error,
                         "a push subscription that is gone was not dropped",
@@ -316,7 +327,12 @@ impl WebPush {
                 // Display appends the URL, path included. The host is
                 // logged beside it, which is all the log needs.
                 let error = error.without_url();
-                push_failed_info(&host, &error, "a push did not reach its push service");
+                push_failed(
+                    "unreachable",
+                    Some(&host),
+                    &error,
+                    "a push did not reach its push service",
+                );
             }
         }
     }
@@ -450,7 +466,12 @@ impl Session {
                         self.webpush_fail("INVALID_PARAMS", &[&sub, &endpoint], &error.to_string());
                     }
                     Err(error) => {
-                        push_failed_warn(None, &error, "a push subscription was not kept");
+                        push_failed(
+                            "subscription-write",
+                            None,
+                            &error,
+                            "a push subscription was not kept",
+                        );
                         self.webpush_fail(
                             "INTERNAL_ERROR",
                             &[&sub, &endpoint],
@@ -659,7 +680,12 @@ async fn active(shared: &Shared, push: &WebPush) -> Option<Vec<Subscription>> {
     {
         Ok(subscriptions) => Some(subscriptions),
         Err(error) => {
-            push_failed_warn(None, &error, "the push subscriptions could not be read");
+            push_failed(
+                "subscription-read",
+                None,
+                &error,
+                "the push subscriptions could not be read",
+            );
             None
         }
     }
@@ -677,7 +703,12 @@ async fn ask_agent(client: &mimid_frontend_client::Client, push: &WebPush) {
     let credentials: std::collections::BTreeSet<_> = match push.subscriptions.list(FRONT_END) {
         Ok(subscriptions) => subscriptions.iter().map(|s| s.credential).collect(),
         Err(error) => {
-            push_failed_warn(None, &error, "the push subscriptions could not be read");
+            push_failed(
+                "subscription-read",
+                None,
+                &error,
+                "the push subscriptions could not be read",
+            );
             return;
         }
     };
@@ -1154,25 +1185,31 @@ mod tests {
     /// provokes them, as nextest runs it.
     #[test]
     fn push_events_are_one_line_per_window() {
-        let failed_before = Refusal::AgentIrcPushFailed.total();
-        let gone_before = Refusal::AgentIrcPushGone.total();
-        let refused_before = Refusal::AgentIrcPushRefused.total();
+        let failed_before = Refusal::AgentPushFailed.total();
+        let gone_before = Refusal::AgentPushGone.total();
         let error = std::io::Error::other("push failed");
         mimid_telemetry::refusals::reset_test_clock();
         let captured = mimid_telemetry::logging::testing::lines(|| {
             for _ in 0..1_000 {
-                push_failed_info(
-                    "push.example",
+                push_failed(
+                    "unreachable",
+                    Some("push.example"),
                     &error,
                     "a push did not reach its push service",
                 );
-                push_failed_warn(Some("push.example"), &error, "a push was not encrypted");
+                push_failed(
+                    "encrypt",
+                    Some("push.example"),
+                    &error,
+                    "a push was not encrypted",
+                );
                 push_gone("push.example", 410);
                 push_refused("push.example", 500);
             }
             mimid_telemetry::refusals::advance_test_clock(mimid_telemetry::refusals::WINDOW);
-            push_failed_info(
-                "push.example",
+            push_failed(
+                "unreachable",
+                Some("push.example"),
                 &error,
                 "a push did not reach its push service",
             );
@@ -1180,30 +1217,29 @@ mod tests {
             push_refused("push.example", 500);
         });
         mimid_telemetry::refusals::reset_test_clock();
-        assert_eq!(Refusal::AgentIrcPushFailed.total() - failed_before, 2_001);
-        assert_eq!(Refusal::AgentIrcPushGone.total() - gone_before, 1_001);
-        assert_eq!(Refusal::AgentIrcPushRefused.total() - refused_before, 1_001);
-        for (event, level) in [
-            ("agent_irc_push_failed", "INFO"),
-            ("agent_irc_push_gone", "INFO"),
-            ("agent_irc_push_refused", "INFO"),
-        ] {
+        // Three causes share the one window -- unreachable, encrypt and
+        // refused -- so the failure count is three rounds of 1_000 plus
+        // the two after the window, the unreachable one and the refusal.
+        assert_eq!(Refusal::AgentPushFailed.total() - failed_before, 3_002);
+        assert_eq!(Refusal::AgentPushGone.total() - gone_before, 1_001);
+        for (event, suppressed) in [("agent_push_failed", 2_999), ("agent_push_gone", 999)] {
             let lines: Vec<_> = captured
                 .iter()
                 .filter(|line| line["event"] == event)
                 .collect();
             assert_eq!(lines.len(), 2, "{event}: {captured:#?}");
-            assert_eq!(lines[0]["level"], level, "{event}");
+            assert_eq!(lines[0]["level"], "INFO", "{event}");
             assert_eq!(lines[0]["fields"]["suppressed"], 0, "{event}");
-            // `agent_irc_push_failed` is counted twice per round: an
-            // INFO and a WARN site share the one window.
-            let suppressed = if event == "agent_irc_push_failed" {
-                1_999
-            } else {
-                999
-            };
             assert_eq!(lines[1]["fields"]["suppressed"], suppressed, "{event}");
         }
+        // The cause is what tells the merged causes apart, and the
+        // front end is on every line (bead mimid-hehk.211.2).
+        let first_failure = captured
+            .iter()
+            .find(|line| line["event"] == "agent_push_failed")
+            .expect("a failure line");
+        assert_eq!(first_failure["fields"]["cause"], "unreachable");
+        assert_eq!(first_failure["fields"]["front_end"], FRONT_END);
     }
 
     /// Bead mimid-hehk.131: `run`'s shutdown aborts and reaps a send

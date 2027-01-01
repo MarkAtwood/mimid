@@ -503,14 +503,18 @@ async fn configs(
         .collect()
 }
 
-/// The `agent_jmap_push_refused` line, rate limited (bead
-/// mimid-hehk.199): one window for the event, not one per subscription,
-/// since a user can register many subscriptions and a window each would
-/// multiply the lines by however many they register.
+/// The `agent_push_failed` line with a `cause` of `"refused"`, rate
+/// limited (bead mimid-hehk.199): one window for the event, not one per
+/// subscription, since a user can register many subscriptions and a
+/// window each would multiply the lines by however many they register.
+/// IRC shares the window (bead mimid-hehk.211.2).
 fn log_refused(host: &str, status: u16) {
-    if let Some(suppressed) = Refusal::AgentJmapPushRefused.count() {
-        tracing::warn!(
-            name: "agent_jmap_push_refused",
+    mimid_telemetry::push::failed(FRONT_END, "refused");
+    if let Some(suppressed) = Refusal::AgentPushFailed.count() {
+        tracing::info!(
+            name: "agent_push_failed",
+            front_end = FRONT_END,
+            cause = "refused",
             host = %host,
             status,
             suppressed,
@@ -519,12 +523,15 @@ fn log_refused(host: &str, status: u16) {
     }
 }
 
-/// The `agent_jmap_push_unreachable` line, rate limited as
-/// [`log_refused`] is (bead mimid-hehk.199).
+/// The `agent_push_failed` line with a `cause` of `"unreachable"`,
+/// rate limited as [`log_refused`] is (bead mimid-hehk.199).
 fn log_unreachable(host: &str, error: &(dyn std::error::Error + 'static)) {
-    if let Some(suppressed) = Refusal::AgentJmapPushUnreachable.count() {
-        tracing::warn!(
-            name: "agent_jmap_push_unreachable",
+    mimid_telemetry::push::failed(FRONT_END, "unreachable");
+    if let Some(suppressed) = Refusal::AgentPushFailed.count() {
+        tracing::info!(
+            name: "agent_push_failed",
+            front_end = FRONT_END,
+            cause = "unreachable",
             host = %host,
             error,
             suppressed,
@@ -571,8 +578,11 @@ async fn send(
     let encrypted = match push_crypto::encrypt(body, &keys, PAD_TO) {
         Ok(encrypted) => encrypted,
         Err(error) => {
-            tracing::warn!(
-                name: "agent_jmap_push_failed",
+            mimid_telemetry::push::failed(FRONT_END, "encrypt");
+            tracing::info!(
+                name: "agent_push_failed",
+                front_end = FRONT_END,
+                cause = "encrypt",
                 host = %host,
                 error = &error as &dyn std::error::Error,
                 "a push was not encrypted"
@@ -600,7 +610,8 @@ async fn send(
         // RFC 8030 §7: the subscription is gone for good.
         Ok(response) if matches!(response.status().as_u16(), 404 | 410) => {
             tracing::info!(
-                name: "agent_jmap_push_gone",
+                name: "agent_push_gone",
+                front_end = FRONT_END,
                 host = %host,
                 status = response.status().as_u16(),
                 "a push endpoint is gone; the subscription is dropped"
@@ -638,14 +649,18 @@ mod tests {
     #[error("unreachable for the test")]
     struct Unreachable;
 
-    /// A burst of push-service failures writes one line per event, the
-    /// first, and counts every one (bead mimid-hehk.199). The windows
-    /// are process-global, so this is the only test in this binary that
-    /// provokes them, as nextest runs it.
+    /// A burst of push failures writes one line per window and counts
+    /// every one (bead mimid-hehk.199), and the causes SHARE that
+    /// window: one name, one window, so a storm of one cause hides the
+    /// others from the log while `mimid.refusals` still counts them
+    /// (bead mimid-hehk.211.2). The windows are process-global, so this
+    /// is the only test in this binary that provokes them, as nextest
+    /// runs it.
     #[test]
-    fn push_failures_are_one_line_per_window() {
-        let refused_before = Refusal::AgentJmapPushRefused.total();
-        let unreachable_before = Refusal::AgentJmapPushUnreachable.total();
+    fn push_failures_are_one_line_per_window_across_causes() {
+        let failed_before = Refusal::AgentPushFailed.total();
+        let unreachable_before = mimid_telemetry::push::total(FRONT_END, "unreachable");
+        let refused_before = mimid_telemetry::push::total(FRONT_END, "refused");
         mimid_telemetry::refusals::reset_test_clock();
         let captured = mimid_telemetry::logging::testing::lines(|| {
             for _ in 0..1_000 {
@@ -657,31 +672,36 @@ mod tests {
             log_unreachable("push.example", &Unreachable);
         });
         mimid_telemetry::refusals::reset_test_clock();
-        assert_eq!(
-            Refusal::AgentJmapPushRefused.total() - refused_before,
-            1_001
-        );
-        assert_eq!(
-            Refusal::AgentJmapPushUnreachable.total() - unreachable_before,
-            1_001
-        );
-        let refused: Vec<_> = captured
+        // Both causes count against the one window: 2_000 in the
+        // burst, then two more after it.
+        assert_eq!(Refusal::AgentPushFailed.total() - failed_before, 2_002);
+        let failed: Vec<_> = captured
             .iter()
-            .filter(|line| line["event"] == "agent_jmap_push_refused")
+            .filter(|line| line["event"] == "agent_push_failed")
             .collect();
-        let unreachable: Vec<_> = captured
-            .iter()
-            .filter(|line| line["event"] == "agent_jmap_push_unreachable")
-            .collect();
-        assert_eq!(refused.len(), 2, "{captured:#?}");
-        assert_eq!(unreachable.len(), 2, "{captured:#?}");
-        for line in &refused {
-            assert_eq!(line["level"], "WARN");
+        assert_eq!(failed.len(), 2, "{captured:#?}");
+        for line in &failed {
+            assert_eq!(line["level"], "INFO");
             assert_eq!(line["fields"]["host"], "push.example");
+            assert_eq!(line["fields"]["front_end"], FRONT_END);
         }
-        assert_eq!(refused[0]["fields"]["suppressed"], 0);
-        assert_eq!(refused[1]["fields"]["suppressed"], 999);
-        assert_eq!(unreachable[0]["fields"]["suppressed"], 0);
-        assert_eq!(unreachable[1]["fields"]["suppressed"], 999);
+        // The first caller of the window writes; the other cause is
+        // suppressed rather than given a line of its own.
+        assert_eq!(failed[0]["fields"]["cause"], "refused");
+        assert_eq!(failed[0]["fields"]["suppressed"], 0);
+        assert_eq!(failed[1]["fields"]["cause"], "refused");
+        assert_eq!(failed[1]["fields"]["suppressed"], 1_999);
+        // What the suppressed lines cost the log, the counter keeps:
+        // "unreachable" wrote no line at all in this burst and is still
+        // counted, which is the whole reason the counter is labelled by
+        // cause (decision mimid-1wgh.408).
+        assert_eq!(
+            mimid_telemetry::push::total(FRONT_END, "unreachable") - unreachable_before,
+            1_001
+        );
+        assert_eq!(
+            mimid_telemetry::push::total(FRONT_END, "refused") - refused_before,
+            1_001
+        );
     }
 }

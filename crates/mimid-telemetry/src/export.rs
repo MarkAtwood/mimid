@@ -245,6 +245,7 @@ impl Telemetry {
         if meter.is_some() {
             crate::refusals::install();
             crate::peer_deviation::install();
+            crate::push::install();
         }
         Ok(Self {
             tracer,

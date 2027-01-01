@@ -174,6 +174,14 @@ fn invalid(method: &str, why: impl Into<String>) -> JmapError {
 }
 
 /// The credential table could not be read or written.
+///
+/// ERROR, where every other `agent_credentials_unreadable` site is
+/// WARN, and the difference is real rather than an oversight (bead
+/// mimid-hehk.211.2). The others are a refresh that failed: the table
+/// loaded earlier is still in memory and still answering checks, so
+/// the agent carries on with data that may be stale. Here the call
+/// itself failed and is answered `server_unavailable`, so something a
+/// user asked for did not happen.
 fn unavailable(method: &str, error: &CredentialError) -> JmapError {
     tracing::error!(
         name: "agent_credentials_unreadable",
