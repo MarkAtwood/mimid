@@ -1,0 +1,22 @@
+{
+  "id": "mimid-xhtb.11.6.6",
+  "title": "wire: GroupInfoExtensions off OpenMLS, needs emls's §17.3 placement table",
+  "description": "wire::GroupInfoExtensions is the last RFC 9420 §13.1 enforcement point\nin mimi-mls still backed by OpenMLS (`Extensions\u003cOpenMlsGroupInfo\u003e`,\nwire/rfc9420.rs). After mimid-xhtb.11.6.3 it is the ONE home for those\nrules -- GroupInfo and PartialGroupInfo both decode their extension\nlists through it -- which makes it worth more than it looks: a\nregression here is a regression in both.\n\nIt cannot move to emls as things stand. The three rules are:\n\n  * no duplicate extension type;\n  * no type §13.1 does not allow in a GroupInfo;\n  * external_pub's body is exactly one HPKEPublicKey opaque\u003cV\u003e.\n\nemls's public Extensions API (get, decode_ext, decode_ext_with,\nhas_duplicates, types) covers the first and, with decode_ext, the\nthird. It does not cover the second: ExtensionType::rfc9420_messages,\nthe §17.3 placement table, is pub(crate), as is\ngroup::check_group_info_extensions.\n\nTWO WAYS, and the choice is the bead:\n\n(a) Ask emls to make the placement table public -- either\n    `ExtensionType::rfc9420_messages` as it stands, or a narrower\n    `ExtensionType::allowed_in_group_info()`. Right if other emls\n    users need §13.1 at a decode boundary, which they plausibly do,\n    since the rule is an RFC 9420 MUST and emls already owns the\n    table. Costs a published API surface emls has to keep.\n\n(b) Keep a five-entry table in mimid. The constants existed until\n    .11.6.3 deleted them (spec::extension_type) and the git history\n    has them. Cheap, no upstream dependency, and it is mimid\n    duplicating a table emls maintains -- exactly what .11.6.3 was\n    meant to stop.\n\nAsk the emls agent before choosing; (a) is a question for them, not a\ndecision mimid can take alone. decision mimid-1wgh.394 holds mimid's\n§13.1 reading and is the argument to hand them.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2027-01-01T20:27:17.401864159Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2027-01-01T20:27:17.401864159Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-xhtb.11.6.6",
+      "depends_on_id": "mimid-xhtb.11.6",
+      "type": "parent-child",
+      "created_at": "2027-01-01T20:27:17.495897995Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}
