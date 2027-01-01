@@ -16,6 +16,16 @@
 //! until the daemon is started again, so every `REHASH` until then says
 //! so again rather than falling silent about a file the daemon is not
 //! running.
+//!
+//! That promise is the ANSWER's, and [`Reloaded`] carries it on every
+//! reload. The log line is not the answer and does not repeat: it is
+//! written only when the outcome differs from the one written last, so
+//! a file nobody has edited logs once however many times `REHASH`
+//! asks. Without that the line had no bound at all, and a registered
+//! client could drive it as fast as it could send `REHASH`, because
+//! `needs_restart` is non-empty on every reload by the design above and
+//! a local `[tls]` source puts the certificate in `applied` every time
+//! too (bead mimid-hehk.215.1).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -40,6 +50,13 @@ pub(crate) struct Reloader {
     /// certificate again where the source stays on this machine (bead
     /// mimid-1wgh.140.9).
     tls: Option<Arc<crate::tls::Tls>>,
+    /// The last outcome the log line carried, so an unchanged file is
+    /// logged once and not once per `REHASH` (bead mimid-hehk.215.1).
+    /// A `std::sync::Mutex` only because `reload` takes `&self`: it is
+    /// read and written inside `running`'s critical section, which
+    /// already serialises two reloads, and it is replaced whole, so a
+    /// panic cannot leave it half changed.
+    last_logged: std::sync::Mutex<Option<(Vec<String>, Vec<String>)>>,
 }
 
 impl std::fmt::Debug for Reloader {
@@ -67,6 +84,7 @@ impl Reloader {
             running: tokio::sync::Mutex::new(config.clone()),
             stores,
             tls,
+            last_logged: std::sync::Mutex::new(None),
         }
     }
 
@@ -184,7 +202,20 @@ impl Reload for Reloader {
                 }
             }
             let needs_restart = names(&changes.needs_restart);
-            if !applied.is_empty() || !needs_restart.is_empty() {
+            // The empty outcome is recorded too, so a change, a quiet
+            // reload, then the same change again is logged twice: the
+            // second is news after the silence.
+            let news = {
+                let outcome = (applied.clone(), needs_restart.clone());
+                let mut last = self
+                    .last_logged
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let news = last.as_ref() != Some(&outcome);
+                *last = Some(outcome);
+                news
+            };
+            if news && (!applied.is_empty() || !needs_restart.is_empty()) {
                 // Names only, never values: a value here would put
                 // `invites` in the log on the way to putting a password
                 // there. Logged after the certificate, so `applied`
@@ -192,7 +223,10 @@ impl Reload for Reloader {
                 // had done so far. Nothing at all when the file matches
                 // the settings in use: that is no state transition, and
                 // a REHASH still answers its user that the file has not
-                // changed (decision mimid-1wgh.404).
+                // changed (decision mimid-1wgh.404). Nothing either when
+                // this reload did what the last one did, which is what
+                // bounds the line (bead mimid-hehk.215.1); the answer
+                // below still carries it every time.
                 tracing::info!(
                     name: "agent_config_reloaded",
                     asked_by,
@@ -323,6 +357,43 @@ mod log_tests {
         let path = file(&dir, "listen = \"127.0.0.1:8484\"\n");
         let reloader = reloader(&path);
         assert_eq!(logged(&reloader, "SIGHUP").await, "");
+    }
+
+    /// Oracle: bead mimid-hehk.215.1. A registered client can send
+    /// `REHASH` as fast as it can write, and `needs_restart` is
+    /// non-empty on every reload of an edited file by design, so the
+    /// line is written only when the outcome differs from the one
+    /// written last. The answer is not deduplicated and names what
+    /// waits for a restart every time, which is the promise this
+    /// module's documentation makes.
+    #[tokio::test]
+    async fn an_unchanging_file_is_logged_once_however_many_reloads_ask() {
+        let dir = dir("driven-in-a-loop");
+        let path = file(&dir, "listen = \"127.0.0.1:8484\"\n");
+        let reloader = reloader(&path);
+        file(&dir, "listen = \"127.0.0.1:8485\"\n");
+
+        let first = logged(&reloader, "REHASH").await;
+        assert!(first.contains("needs_restart=\"listen\""), "{first}");
+        for n in 0..50 {
+            assert_eq!(logged(&reloader, "REHASH").await, "", "reload {n}");
+            // The answer still says it, every time.
+            assert_eq!(
+                reloader.reload("REHASH").await.needs_restart,
+                ["listen"],
+                "reload {n}"
+            );
+        }
+
+        // A different outcome is news again, and so is the first
+        // outcome after a reload that did nothing.
+        file(&dir, "listen = \"127.0.0.1:8484\"\ninvites = \"any\"\n");
+        let changed = logged(&reloader, "REHASH").await;
+        assert!(changed.contains("applied=\"invites\""), "{changed}");
+        assert_eq!(logged(&reloader, "REHASH").await, "", "the same again");
+        file(&dir, "listen = \"127.0.0.1:8485\"\ninvites = \"any\"\n");
+        let again = logged(&reloader, "REHASH").await;
+        assert!(again.contains("needs_restart=\"listen\""), "{again}");
     }
 
     /// A refusal carries the one line the error's `Display` holds and

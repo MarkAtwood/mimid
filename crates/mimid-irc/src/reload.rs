@@ -7,6 +7,15 @@
 //! program is started again. What a reload does put in use is the TLS
 //! certificate: the files `[tls]` names are read again, as the agent
 //! reads its own on `REHASH`.
+//!
+//! The answer names what needs a restart on every reload. The log line
+//! does not: it is written only when the outcome differs from the one
+//! written last, so a file nobody has edited logs once however many
+//! times `REHASH` asks. Without that the line had no bound, and a
+//! registered client could drive it as fast as it could send `REHASH`,
+//! since the needs-restart list above is non-empty on every reload and
+//! `[tls]` puts the certificate in `applied` every time too (bead
+//! mimid-hehk.215.1). The agent's line is bounded the same way.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,6 +37,12 @@ pub(crate) struct Reloader {
     certificate: Option<Arc<Certificate>>,
     /// Serialises two reloads, so their answers do not interleave.
     turn: tokio::sync::Mutex<()>,
+    /// The last outcome the log line carried, so an unchanged file is
+    /// logged once and not once per `REHASH` (bead mimid-hehk.215.1).
+    /// A `std::sync::Mutex` only because `reload` takes `&self`: it is
+    /// read and written inside `turn`'s critical section, and replaced
+    /// whole, so a panic cannot leave it half changed.
+    last_logged: std::sync::Mutex<Option<(Vec<String>, Vec<String>)>>,
 }
 
 impl Reloader {
@@ -41,6 +56,7 @@ impl Reloader {
             running,
             certificate,
             turn: tokio::sync::Mutex::new(()),
+            last_logged: std::sync::Mutex::new(None),
         }
     }
 }
@@ -91,13 +107,28 @@ impl Reload for Reloader {
                     ),
                 }
             }
-            if !applied.is_empty() || !needs_restart.is_empty() {
+            // The empty outcome is recorded too, so a change, a quiet
+            // reload, then the same change again is logged twice: the
+            // second is news after the silence.
+            let news = {
+                let outcome = (applied.clone(), needs_restart.clone());
+                let mut last = self
+                    .last_logged
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let news = last.as_ref() != Some(&outcome);
+                *last = Some(outcome);
+                news
+            };
+            if news && (!applied.is_empty() || !needs_restart.is_empty()) {
                 // Names only, never values. Nothing at all when the
                 // file matches the settings in use: that is no state
                 // transition, and a REHASH still answers its user that
-                // the file has not changed. The agent's own line is the
-                // same shape (decision mimid-1wgh.404); what still
-                // bounds its volume is bead mimid-hehk.215.1.
+                // the file has not changed. Nothing either when this
+                // reload did what the last one did, which is what
+                // bounds the line (bead mimid-hehk.215.1); the answer
+                // below still carries it every time. The agent's own
+                // line is the same shape (decision mimid-1wgh.404).
                 tracing::info!(
                     name: "irc_config_reloaded",
                     asked_by,
@@ -108,5 +139,103 @@ impl Reload for Reloader {
             }
             Reloaded::new(applied, needs_restart)
         })
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use std::io::Write;
+    use std::sync::{Mutex, PoisonError};
+
+    use super::*;
+
+    /// A `tracing` writer into a shared buffer, as the agent's own
+    /// reload tests use.
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A configuration file naming `socket`, written to `dir`.
+    fn file(dir: &std::path::Path, socket: &str) -> PathBuf {
+        let credential = dir.join("credential");
+        std::fs::write(&credential, "secret\n").unwrap();
+        let path = dir.join("mimid-irc.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "state_dir = \"{}\"\nsocket = \"{socket}\"\ncredential_file = \"{}\"\n\
+                 [irc]\nlisten = \"127.0.0.1:0\"\n",
+                dir.join("state").display(),
+                credential.display(),
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    /// What one `reload` wrote to the log.
+    async fn logged(reloader: &Reloader, asked_by: &str) -> String {
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        reloader.reload(asked_by).await;
+        drop(guard);
+        String::from_utf8(
+            capture
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        )
+        .expect("UTF-8")
+    }
+
+    /// Oracle: bead mimid-hehk.215.1, as for the agent's own line. Every
+    /// setting here is taken at start, so an edited file names one as
+    /// needing a restart on every reload; the line is written only when
+    /// the outcome differs from the one written last, while the answer
+    /// names it every time.
+    #[tokio::test]
+    async fn an_unchanging_file_is_logged_once_however_many_reloads_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(dir.path(), "/tmp/a.sock");
+        let running = Config::load(&path).expect("the fixture loads");
+        let reloader = Reloader::new(path.clone(), running, None);
+        file(dir.path(), "/tmp/b.sock");
+
+        let first = logged(&reloader, "REHASH").await;
+        assert!(first.contains("needs_restart=\"socket\""), "{first}");
+        for n in 0..50 {
+            assert_eq!(logged(&reloader, "REHASH").await, "", "reload {n}");
+            assert_eq!(
+                reloader.reload("REHASH").await.needs_restart,
+                ["socket"],
+                "the answer still says it, reload {n}"
+            );
+        }
+
+        // A different outcome is news again.
+        file(dir.path(), "/tmp/a.sock");
+        assert_eq!(logged(&reloader, "REHASH").await, "", "back to the start");
+        file(dir.path(), "/tmp/c.sock");
+        let again = logged(&reloader, "REHASH").await;
+        assert!(again.contains("needs_restart=\"socket\""), "{again}");
     }
 }
