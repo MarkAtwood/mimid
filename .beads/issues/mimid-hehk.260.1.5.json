@@ -1,0 +1,33 @@
+{
+  "id": "mimid-hehk.260.1.5",
+  "title": "agent-store: re-measure the save and record what the dirty set bought",
+  "description": "Step 6 of the plan in mimid-hehk.260.1: say what it actually bought,\nas step 1 did, so the next person deciding whether to spend this\neffort has a number instead of an intuition.\n\nTHE METHOD, which worked on 2026-12-31 and should be repeated rather\nthan reinvented: a throwaway #[cfg(test)] module in\ncrates/mimid-agent-store/src/db.rs builds a State of N synthetic\nMessages and times the work a save does before it touches the\ndatabase. Run it with cargo test --release: a debug build is about 5x\nslower and, once mimid-hehk.260.1.4 lands, will also be running the\nfull-rebuild oracle, so a debug figure will be doubly misleading.\n\nMessage has no Default and sender_msg_id is a String, not an Option,\nwhich is the part that cost time to discover.\n\nREVERT THE MODULE AFTERWARDS and put the numbers in the bead. A timing\ntest left in the suite is the clock-dependent thing AGENTS.md bans,\nand nothing in the gate would be measuring anything.\n\nTHE BASELINE TO BEAT, release, from step 1's measurement:\n\n  N        clone    rows_of  digest   total\n  1_000    999us    893us    884us    2.8ms\n  10_000   7.4ms    6.1ms    4.6ms    18.1ms\n  50_000   39.0ms   32.1ms   22.8ms   93.8ms\n  200_000  145.9ms  131.6ms  96.5ms   374.0ms\n\nStep 1 removed the clone column. What step 4 should show is rows_of\nand digest falling to the CHANGED record count instead of the total,\nso the interesting measurement is not one N but a fixed N with a\nvarying number of changed records.\n\nAND RECORD WHAT IT DOES NOT DO: a user who changes 10_000 records in\none action still pays for 10_000. The bead claims saves sub-linear in\nthe total history, never in the size of the change.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2027-01-01T18:38:54.059926314Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2027-01-01T18:38:54.059926314Z",
+  "labels": [
+    "performance"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.260.1.5",
+      "depends_on_id": "mimid-hehk.260.1",
+      "type": "parent-child",
+      "created_at": "2027-01-01T18:38:54.129199322Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-hehk.260.1.5",
+      "depends_on_id": "mimid-hehk.260.1.4",
+      "type": "blocks",
+      "created_at": "2027-01-01T18:39:01.396951132Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}

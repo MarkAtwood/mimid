@@ -1,0 +1,33 @@
+{
+  "id": "mimid-hehk.260.1.4",
+  "title": "agent-store: a debug save checks the dirty set against a full rebuild",
+  "description": "Step 5 of the plan in mimid-hehk.260.1. Mark approved BOTH guards\nrather than the either/or the bead's description offered, because each\nleaves a different hole:\n\n * private fields alone (mimid-hehk.260.1.1 and .2) still let a NEW\n   method mutate and forget to mark, and nothing notices;\n * this check alone leaves a release build silently lossy.\n\nWHAT TO BUILD. In debug builds, a save rebuilds the rows in full and\ncompares them against what the dirty set produced, failing loudly and\nnaming the table and the key that differed. That is the guard and the\noracle test at once, and it runs on every test in the workspace, which\nis where the coverage comes from rather than from a test written for\nit.\n\nThe comparison must exclude the not-saved fields (invites,\ninvite_room_keys, own_did, own_did_keys, identities) or it reports a\ndifference on every save, and it must treat pending_attachments and\ntombstones as mimid-hehk.260.1.3 leaves them.\n\nCOST. Roughly doubles a debug save. At the history sizes tests use\nthat is microseconds; the measured 374ms at 200_000 messages is a\nrelease figure for a history no test builds.\n\nWHY THIS IS NOT THE USUAL \"ADD A TEST\". The failure this catches\ncannot be caught after the fact: a record that is never written is\ngone at the next restart with no error anywhere, unlike the message\nindex of bead mimid-hehk.208, which could be rebuilt and compared. The\ncheck has to run at the save, in the build the tests use.\n\nA REGRESSION TEST COMES FIRST, as for any bug fix: a write that\nmutates without marking, which fails before the check exists.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2027-01-01T18:38:40.808507576Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2027-01-01T18:38:40.808507576Z",
+  "labels": [
+    "performance"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.260.1.4",
+      "depends_on_id": "mimid-hehk.260.1",
+      "type": "parent-child",
+      "created_at": "2027-01-01T18:38:40.875777139Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-hehk.260.1.4",
+      "depends_on_id": "mimid-hehk.260.1.3",
+      "type": "blocks",
+      "created_at": "2027-01-01T18:39:01.046823219Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}

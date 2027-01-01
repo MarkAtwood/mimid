@@ -1,0 +1,33 @@
+{
+  "id": "mimid-hehk.260.1.3",
+  "title": "agent-store: State keeps the changed keys, and a save reads only those",
+  "description": "Step 4 of the plan in mimid-hehk.260.1: the change the whole bead is\nfor. Only safe once mimid-hehk.260.1.1 and .2 have made every write go\nthrough a method that can mark.\n\nWHAT TO BUILD. State keeps a set of changed keys per table. rows_of,\nown_blobs, before_save and keep_objects read only those. The writes\nthat publish no Change mark too: fill_roles, and a front end's ext\nmap, which after step 3 means IRC's nicks and channel names.\n\nWHERE THE WIN IS, AND IS NOT. Of the eight keyed tables only\n`messages` grows with the history, and it is essentially the whole of\nthe measured cost: 131.6ms of rows_of and 96.5ms of digest at 200_000\nmessages. The other seven are small. A dirty set that covered\n`messages` alone would take most of the win; covering the rest is for\nuniformity, not speed, and should not be argued for on speed.\n\nTWO TABLES DO NOT TAKE A PER-KEY MARK AS THEY STAND:\n\n * pending_attachments is keyed by POSITION, format!(\"{i:010}\") over a\n   Vec, so inserting one renumbers every row after it. A per-key mark\n   is wrong. Leave it all-or-nothing, or rekey it first; do not\n   quietly mark the inserted index and lose the shifted rows.\n * tombstones uses the record's own JSON as its key, so a changed\n   tombstone is a different row and there is nothing to mark.\n\nAND THE NOT-SAVED FIELDS MUST NOT BE MARKED: invites,\ninvite_room_keys, own_did, own_did_keys, identities are read from the\nagent each sync and never written.\n\nDONE WHEN a save writes only the changed rows, the workspace passes,\nand mimid-hehk.260.1.4's oracle agrees on every test in the workspace.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2027-01-01T18:38:30.016977471Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2027-01-01T18:38:30.016977471Z",
+  "labels": [
+    "performance"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.260.1.3",
+      "depends_on_id": "mimid-hehk.260.1",
+      "type": "parent-child",
+      "created_at": "2027-01-01T18:38:30.094462259Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-hehk.260.1.3",
+      "depends_on_id": "mimid-hehk.260.1.2",
+      "type": "blocks",
+      "created_at": "2027-01-01T18:39:00.701933038Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}
