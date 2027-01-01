@@ -3,8 +3,6 @@
 use std::io::{Read, Write};
 use std::time::SystemTime;
 
-pub(crate) mod spec;
-
 use openmls::ciphersuite::hash_ref::make_key_package_ref;
 use openmls::key_packages::KeyPackageIn;
 use openmls::key_packages::errors::KeyPackageVerifyError;
@@ -65,13 +63,13 @@ opaque_wire_type! {
 opaque_wire_type! {
     /// RFC 9420 §5.2: `HashReference ProposalRef`, where
     /// `opaque HashReference<V>`.
-    ProposalRef => spec::HashReference
+    ProposalRef => tls_codec::VLBytes
 }
 
 opaque_wire_type! {
     /// RFC 9420 §5.2: `HashReference KeyPackageRef`, where
     /// `opaque HashReference<V>`.
-    KeyPackageRef => spec::HashReference
+    KeyPackageRef => tls_codec::VLBytes
 }
 
 /// RFC 9420 §5.3: `Credential`.
@@ -327,13 +325,15 @@ impl KeyPackage {
         // OpenMLS is kept above for the two things that need crypto, the
         // signatures and the reference hash, which bead mimid-xhtb.11 job
         // 3 covers.
-        let mine = spec::KeyPackage::tls_deserialize_exact(&self.bytes)
-            .map_err(|e| KeyPackageError::Invalid(e.into()))?;
+        let mine: ::emls::messages::KeyPackage =
+            crate::wire::emls_registry()
+                .decode(&self.bytes)
+                .map_err(|e| KeyPackageError::Invalid(Box::new(DecodeMessage(e.to_string()))))?;
         let leaf_node = &mine.leaf_node;
         check_leaf_node_capabilities(leaf_node)?;
         // mls-extensions-11 §5: part of LeafNode validation, so it applies
         // to the LeafNode in a KeyPackage.
-        let dictionary = leaf_node.dictionary();
+        let dictionary = leaf_dictionary(&leaf_node.extensions);
         if let Some(id) = crate::member::first_unlisted_entry(&dictionary) {
             return Err(KeyPackageError::LeafComponentNotListed(id));
         }
@@ -361,20 +361,19 @@ impl KeyPackage {
         // KeyPackage, which then counts as an ordinary one-time KeyPackage
         // (decision mimid-1wgh.7.26). The KeyPackage's own dictionary, not
         // its LeafNode's.
-        let last_resort = mine
-            .extension(spec::APP_DATA_DICTIONARY)
-            .and_then(spec::AppDataDictionary::read)
-            .and_then(|dictionary| {
-                dictionary
-                    .get(LAST_RESORT_KEY_PACKAGE)
-                    .map(<[u8]>::is_empty)
-            })
-            .unwrap_or(false);
+        let last_resort = read_dictionary(&mine.extensions)
+            .into_iter()
+            .find(|(id, _)| *id == LAST_RESORT_KEY_PACKAGE)
+            .is_some_and(|(_, data)| data.is_empty());
 
-        let credential_type = leaf_node.credential.credential_type;
-        let content = leaf_node.credential.content.as_slice().to_vec();
+        let (credential_type, content) =
+            credential_parts(&leaf_node.credential).ok_or_else(|| {
+                KeyPackageError::Invalid(Box::new(DecodeMessage(
+                    "a LeafNode credential that does not re-encode".to_owned(),
+                )))
+            })?;
         Ok(VerifiedKeyPackageInfo {
-            identity: (credential_type == spec::CREDENTIAL_TYPE_BASIC).then(|| content.clone()),
+            identity: (credential_type == CREDENTIAL_TYPE_BASIC).then(|| content.clone()),
             credential: (credential_type, content),
             signature_key: leaf_node.signature_key.as_slice().to_vec(),
             reference,
@@ -393,29 +392,96 @@ impl KeyPackage {
 /// RFC 9420 §7.2 and §7.3: every non-default extension in the LeafNode's
 /// `extensions`, and the LeafNode's credential type, must be listed in its
 /// `capabilities`.
-fn check_leaf_node_capabilities(leaf_node: &spec::LeafNode) -> Result<(), KeyPackageError> {
+fn check_leaf_node_capabilities(
+    leaf_node: &::emls::messages::LeafNode,
+) -> Result<(), KeyPackageError> {
     let capabilities = &leaf_node.capabilities;
-    let unlisted = leaf_node
-        .extensions
-        .iter()
-        .map(|extension| extension.extension_type)
-        .find(|extension_type| {
-            !DEFAULT_EXTENSION_TYPES.contains(extension_type)
-                && !capabilities.extensions.contains(extension_type)
-        });
+    let unlisted = leaf_node.extensions.types().find(|extension_type| {
+        !DEFAULT_EXTENSION_TYPES.contains(&extension_type.0)
+            && !capabilities.extensions.contains(extension_type)
+    });
     if let Some(extension_type) = unlisted {
+        let extension_type = extension_type.0;
         return Err(KeyPackageError::Invalid(
             format!("LeafNode extension {extension_type:#06x} is not in its capabilities").into(),
         ));
     }
-    let credential_type = leaf_node.credential.credential_type;
+    let credential_type = leaf_node.credential.credential_type();
     if !capabilities.credentials.contains(&credential_type) {
+        let credential_type = credential_type.0;
         return Err(KeyPackageError::Invalid(
             format!("LeafNode credential type {credential_type:#06x} is not in its capabilities")
                 .into(),
         ));
     }
     Ok(())
+}
+
+/// An error from emls, as the boxed error [`KeyPackageError::Invalid`]
+/// carries. emls's own error type is not in mimid's public API, so only
+/// its message crosses.
+#[derive(Debug)]
+struct DecodeMessage(String);
+
+impl std::fmt::Display for DecodeMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DecodeMessage {}
+
+/// The `app_data_dictionary` entries in `extensions`, empty where there
+/// is none or it is malformed.
+///
+/// A malformed dictionary reads as no entries rather than failing,
+/// because every dictionary read here sits in an untrusted leaf and
+/// [`crate::backend::AppData`] promises that one member's bad leaf is
+/// not a refusal for the whole group.
+fn read_dictionary(
+    extensions: &::emls::messages::Extensions,
+) -> Vec<(crate::ComponentId, Vec<u8>)> {
+    extensions
+        .decode_ext::<emls_extensions::AppDataDictionary>(::emls::messages::ExtensionType(
+            emls_extensions::APP_DATA_DICTIONARY.0,
+        ))
+        .ok()
+        .flatten()
+        .map(|dictionary| {
+            dictionary
+                .0
+                .into_iter()
+                .map(|(id, data)| (id.0, data))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// As [`read_dictionary`], for a LeafNode's extensions: the value is
+/// used as a [`crate::backend::AppData`], which `Vec<(ComponentId,
+/// Vec<u8>)>` already is.
+fn leaf_dictionary(
+    extensions: &::emls::messages::Extensions,
+) -> Vec<(crate::ComponentId, Vec<u8>)> {
+    read_dictionary(extensions)
+}
+
+/// A credential as RFC 9420 §5.3 frames it: its `credential_type` and
+/// the body that follows, which every arm of the `select` encodes with
+/// a length prefix, so the body is read back as one `opaque<V>`.
+///
+/// Taken by re-encoding the decoded credential rather than by matching
+/// on emls's enum, whose arms differ in shape and in whether a body
+/// keeps its length header. The re-encoding is the bytes that arrived:
+/// this KeyPackage decoded through `decode_emls`, which refuses input
+/// its own encoding does not reproduce, so every value inside it
+/// re-encodes to what was received.
+fn credential_parts(credential: &::emls::messages::Credential) -> Option<(u16, Vec<u8>)> {
+    let encoded = emls_codec::Encode::to_bytes(credential).ok()?;
+    let mut reader = emls_codec::Reader::new(&encoded);
+    let credential_type = reader.u16().ok()?;
+    let content = reader.opaque().ok()?.to_vec();
+    reader.is_empty().then_some((credential_type, content))
 }
 
 impl RequiredCapabilities {
@@ -429,8 +495,8 @@ impl RequiredCapabilities {
     /// the KeyPackage, while
     /// [`crate::didwebvh::key_package_lists_record`] accepts it and
     /// leaves the refusal to `satisfies`.
-    pub(crate) fn lists(&self) -> Option<spec::RequiredCapabilities> {
-        spec::RequiredCapabilities::tls_deserialize_exact(self.as_bytes()).ok()
+    pub(crate) fn lists(&self) -> Option<::emls::messages::RequiredCapabilities> {
+        emls_codec::decode_exact(self.as_bytes()).ok()
     }
 }
 
@@ -450,7 +516,7 @@ pub struct VerifiedKeyPackageInfo {
     cipher_suite: CipherSuite,
     not_before: u64,
     not_after: u64,
-    capabilities: spec::Capabilities,
+    capabilities: ::emls::messages::Capabilities,
     app_components: Vec<u16>,
 }
 
@@ -575,11 +641,11 @@ impl VerifiedKeyPackageInfo {
         let capabilities = &self.capabilities;
         acceptable_suites.contains(&self.cipher_suite)
             && required.extension_types.iter().all(|extension_type| {
-                DEFAULT_EXTENSION_TYPES.contains(extension_type)
+                DEFAULT_EXTENSION_TYPES.contains(&extension_type.0)
                     || capabilities.extensions.contains(extension_type)
             })
             && required.proposal_types.iter().all(|proposal_type| {
-                DEFAULT_PROPOSAL_TYPES.contains(proposal_type)
+                DEFAULT_PROPOSAL_TYPES.contains(&proposal_type.0)
                     || capabilities.proposals.contains(proposal_type)
             })
             && required
@@ -650,6 +716,10 @@ impl Deserialize for Welcome {
         })
     }
 }
+
+/// RFC 9420 §5.3: `basic(0x0001)`, the one `CredentialType` whose
+/// `identity` mimid reads directly.
+const CREDENTIAL_TYPE_BASIC: u16 = 0x0001;
 
 /// RFC 9420 §7.2: the `ratchet_tree` extension type.
 const RATCHET_TREE_EXTENSION: u16 = 0x0002;
@@ -1101,30 +1171,36 @@ mod tests {
         credential_type: u16,
         extensions: Vec<u16>,
         credentials: Vec<u16>,
-    ) -> spec::LeafNode {
-        spec::LeafNode {
-            encryption_key: vec![1; 32].into(),
-            signature_key: vec![2; 32].into(),
-            credential: spec::Credential {
-                credential_type,
-                content: b"alice".to_vec().into(),
+    ) -> ::emls::messages::LeafNode {
+        use ::emls::messages::{
+            Capabilities, CipherSuite, CredentialType, Extension, ExtensionType, LeafNode,
+            LeafNodeSourceData, ProtocolVersion,
+        };
+        LeafNode {
+            encryption_key: vec![1; 32],
+            signature_key: vec![2; 32],
+            credential: ::emls::messages::Credential::Other {
+                credential_type: CredentialType(credential_type),
+                body: b"\x05alice".to_vec(),
             },
-            capabilities: spec::Capabilities {
-                versions: vec![1],
-                cipher_suites: vec![1],
-                extensions,
+            capabilities: Capabilities {
+                versions: vec![ProtocolVersion(1)],
+                cipher_suites: vec![CipherSuite(1)],
+                extensions: extensions.into_iter().map(ExtensionType).collect(),
                 proposals: Vec::new(),
-                credentials,
+                credentials: credentials.into_iter().map(CredentialType).collect(),
             },
-            leaf_node_source: spec::LeafNodeSource::Update,
-            extensions: extension_types
-                .iter()
-                .map(|extension_type| spec::Extension {
-                    extension_type: *extension_type,
-                    extension_data: Vec::new().into(),
-                })
-                .collect(),
-            signature: vec![3; 64].into(),
+            source: LeafNodeSourceData::Update,
+            extensions: ::emls::messages::Extensions(
+                extension_types
+                    .iter()
+                    .map(|extension_type| Extension {
+                        extension_type: ExtensionType(*extension_type),
+                        extension_data: Vec::new(),
+                    })
+                    .collect(),
+            ),
+            signature: vec![3; 64],
         }
     }
 
@@ -1135,21 +1211,24 @@ mod tests {
     /// and a swap would survive any round trip.
     #[test]
     fn required_capabilities_reports_its_three_lists() {
-        let encoded = spec::RequiredCapabilities {
-            extension_types: vec![0x0303],
-            proposal_types: vec![0x0404],
-            credential_types: vec![0x0505],
-        }
-        .tls_serialize_detached()
-        .expect("encode");
+        use ::emls::messages::{CredentialType, ExtensionType, ProposalType};
 
-        let required = RequiredCapabilities::tls_deserialize_exact(&encoded)
-            .expect("the newtype decodes what spec wrote");
+        // Hand-encoded, so the expected value comes from outside the
+        // decoder: three `uint16 v<V>` lists, each two bytes long.
+        #[rustfmt::skip]
+        let encoded: &[u8] = &[
+            0x02, 0x03, 0x03, // extension_types<V>
+            0x02, 0x04, 0x04, // proposal_types<V>
+            0x02, 0x05, 0x05, // credential_types<V>
+        ];
+
+        let required = RequiredCapabilities::tls_deserialize_exact(encoded)
+            .expect("the newtype decodes the hand-encoded bytes");
         let lists = required.lists().expect("and reads its lists back");
 
-        assert_eq!(lists.extension_types, vec![0x0303]);
-        assert_eq!(lists.proposal_types, vec![0x0404]);
-        assert_eq!(lists.credential_types, vec![0x0505]);
+        assert_eq!(lists.extension_types, vec![ExtensionType(0x0303)]);
+        assert_eq!(lists.proposal_types, vec![ProposalType(0x0404)]);
+        assert_eq!(lists.credential_types, vec![CredentialType(0x0505)]);
     }
 
     /// RFC 9420 §7.2: a non-default extension in a LeafNode's
@@ -1160,9 +1239,9 @@ mod tests {
 
         let leaf = leaf_node(
             &[UNLISTED],
-            spec::CREDENTIAL_TYPE_BASIC,
+            CREDENTIAL_TYPE_BASIC,
             Vec::new(),
-            vec![spec::CREDENTIAL_TYPE_BASIC],
+            vec![CREDENTIAL_TYPE_BASIC],
         );
         assert!(matches!(
             check_leaf_node_capabilities(&leaf),
@@ -1171,9 +1250,9 @@ mod tests {
 
         let leaf = leaf_node(
             &[UNLISTED],
-            spec::CREDENTIAL_TYPE_BASIC,
+            CREDENTIAL_TYPE_BASIC,
             vec![UNLISTED],
-            vec![spec::CREDENTIAL_TYPE_BASIC],
+            vec![CREDENTIAL_TYPE_BASIC],
         );
         assert!(
             check_leaf_node_capabilities(&leaf).is_ok(),
@@ -1187,9 +1266,9 @@ mod tests {
     fn a_default_extension_type_need_not_be_listed() {
         let leaf = leaf_node(
             &[*DEFAULT_EXTENSION_TYPES.end()],
-            spec::CREDENTIAL_TYPE_BASIC,
+            CREDENTIAL_TYPE_BASIC,
             Vec::new(),
-            vec![spec::CREDENTIAL_TYPE_BASIC],
+            vec![CREDENTIAL_TYPE_BASIC],
         );
 
         assert!(check_leaf_node_capabilities(&leaf).is_ok());
@@ -1203,7 +1282,7 @@ mod tests {
             &[],
             crate::x509::CREDENTIAL_TYPE_X509,
             Vec::new(),
-            vec![spec::CREDENTIAL_TYPE_BASIC],
+            vec![CREDENTIAL_TYPE_BASIC],
         );
         assert!(matches!(
             check_leaf_node_capabilities(&leaf),
@@ -1221,7 +1300,7 @@ mod tests {
             "and is accepted once the capabilities list it"
         );
 
-        let leaf = leaf_node(&[], spec::CREDENTIAL_TYPE_BASIC, Vec::new(), Vec::new());
+        let leaf = leaf_node(&[], CREDENTIAL_TYPE_BASIC, Vec::new(), Vec::new());
         assert!(
             matches!(
                 check_leaf_node_capabilities(&leaf),
@@ -1229,5 +1308,598 @@ mod tests {
             ),
             "basic is not exempt: RFC 9420 §7.2 makes no credential type default"
         );
+    }
+
+    /// An `AppDataDictionary` encoding `entries` in the order given,
+    /// written out by hand so that a test can write an order
+    /// mls-extensions-11 §4.6 forbids. emls's type holds a `BTreeMap`
+    /// and cannot express one.
+    fn dictionary(entries: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (component_id, data) in entries {
+            body.extend(component_id.to_be_bytes());
+            body.push(u8::try_from(data.len()).expect("a short test entry"));
+            body.extend(*data);
+        }
+        let mut encoded = vec![u8::try_from(body.len()).expect("a short test dictionary")];
+        encoded.extend(body);
+        encoded
+    }
+
+    /// A minimal emls LeafNode whose source is `source`.
+    fn spec_leaf_node(source: ::emls::messages::LeafNodeSourceData) -> ::emls::messages::LeafNode {
+        use ::emls::messages::{
+            Capabilities, CipherSuite, Credential, CredentialType, Extensions, LeafNode,
+            ProtocolVersion,
+        };
+        LeafNode {
+            encryption_key: vec![1; 32],
+            signature_key: vec![2; 32],
+            credential: Credential::Basic {
+                identity: b"mimi://a.example/u/alice".to_vec(),
+            },
+            capabilities: Capabilities {
+                // Distinct per list, so that a field swap shows:
+                // see `each_capabilities_list_is_the_one_the_rfc_puts_there`.
+                versions: vec![ProtocolVersion(1)],
+                cipher_suites: vec![CipherSuite(2)],
+                extensions: vec![::emls::messages::ExtensionType(0x0303)],
+                proposals: vec![::emls::messages::ProposalType(0x0404)],
+                credentials: vec![CredentialType(CREDENTIAL_TYPE_BASIC)],
+            },
+            source,
+            extensions: Extensions(Vec::new()),
+            signature: vec![3; 64],
+        }
+    }
+
+    /// A minimal emls KeyPackage, encoded.
+    fn spec_key_package() -> Vec<u8> {
+        use ::emls::messages::{
+            CipherSuite, Extensions, LeafNodeSourceData, Lifetime, ProtocolVersion,
+        };
+        emls_codec::Encode::to_bytes(&::emls::messages::KeyPackage {
+            version: ProtocolVersion(1),
+            cipher_suite: CipherSuite(1),
+            init_key: vec![4; 32],
+            leaf_node: spec_leaf_node(LeafNodeSourceData::KeyPackage(Lifetime {
+                not_before: 0,
+                not_after: u64::MAX,
+            })),
+            extensions: Extensions(Vec::new()),
+            signature: vec![5; 64],
+        })
+        .expect("encode a KeyPackage")
+    }
+
+    /// A credential is a type code and one `opaque<V>`, for every
+    /// credential type mimid handles, and the body comes back whole.
+    ///
+    /// This is what [`credential_parts`] promises, and the arms of
+    /// emls's `Credential` differ in shape, so each is checked against
+    /// bytes written out by hand rather than against the enum.
+    #[test]
+    fn a_credential_is_a_type_code_and_one_opaque_body() {
+        for (credential_type, body) in [
+            (CREDENTIAL_TYPE_BASIC, &b"mimi://a.example/u/alice"[..]),
+            (crate::x509::CREDENTIAL_TYPE_X509, &b"\x08leaf der"[..]),
+            // did_webvh, whose draft carries the credential as one
+            // opaque vector for exactly this reason.
+            (0x0005, &b"a did:webvh log"[..]),
+            // An empty body is a credential too.
+            (CREDENTIAL_TYPE_BASIC, &b""[..]),
+        ] {
+            let mut encoded = credential_type.to_be_bytes().to_vec();
+            encoded.push(u8::try_from(body.len()).expect("a short test body"));
+            encoded.extend(body);
+
+            let decoded: ::emls::messages::Credential = crate::wire::emls_registry()
+                .decode(&encoded)
+                .expect("decode");
+            let (read_type, content) = credential_parts(&decoded).expect("the parts read back");
+
+            assert_eq!(read_type, credential_type);
+            assert_eq!(content, body);
+            assert_eq!(
+                emls_codec::Encode::to_bytes(&decoded).expect("re-encode"),
+                encoded
+            );
+        }
+    }
+
+    /// A credential whose body is not a single `opaque<V>` is refused
+    /// rather than read as far as it goes.
+    #[test]
+    fn a_credential_whose_body_is_not_one_opaque_is_refused() {
+        // Type code, a one-byte body, then a byte too many.
+        assert!(Credential::tls_deserialize_exact(b"\x00\x01\x01A!").is_err());
+        // A length that claims more than the body holds.
+        assert!(Credential::tls_deserialize_exact(b"\x00\x01\x04ab").is_err());
+        // A type code and nothing else.
+        assert!(Credential::tls_deserialize_exact(b"\x00\x01").is_err());
+    }
+
+    /// Code points this build does not know are values, not errors:
+    /// RFC 9420 §13.5 has clients send GREASE values in `capabilities`
+    /// and requires others to tolerate them.
+    #[test]
+    fn capabilities_keep_code_points_this_build_does_not_know() {
+        use ::emls::messages::{
+            Capabilities, CipherSuite, CredentialType, ExtensionType, ProposalType, ProtocolVersion,
+        };
+
+        // 0x0A0A is one of §13.5's GREASE values.
+        for code_point in [0x0A0Au16, 0xFFFF, 0x0000] {
+            let mine = Capabilities {
+                versions: vec![ProtocolVersion(code_point)],
+                cipher_suites: vec![CipherSuite(code_point)],
+                extensions: vec![ExtensionType(code_point)],
+                proposals: vec![ProposalType(code_point)],
+                credentials: vec![CredentialType(code_point)],
+            };
+            let encoded = emls_codec::Encode::to_bytes(&mine).expect("encode");
+            let decoded: Capabilities = emls_codec::decode_exact(&encoded).expect("decode");
+
+            assert_eq!(decoded.versions, vec![ProtocolVersion(code_point)]);
+            assert_eq!(decoded.credentials, vec![CredentialType(code_point)]);
+            assert_eq!(
+                emls_codec::Encode::to_bytes(&decoded).expect("re-encode"),
+                encoded
+            );
+        }
+    }
+
+    /// `leaf_node_source` governs a `select`, so a value outside it
+    /// leaves the rest of the LeafNode unparsable and is refused.
+    /// `reserved(0)` and anything above `commit(3)` are such values.
+    #[test]
+    fn a_leaf_node_source_outside_the_select_is_refused() {
+        use ::emls::messages::{LeafNode, LeafNodeSourceData};
+
+        let node = spec_leaf_node(LeafNodeSourceData::Update);
+        let good = emls_codec::Encode::to_bytes(&node).expect("encode");
+        emls_codec::decode_exact::<LeafNode>(&good).expect("the Update source decodes");
+
+        // The discriminant sits after the four fields before it, not
+        // at the first byte that happens to equal 2.
+        let source_at = emls_codec::Encode::to_bytes(&node.encryption_key)
+            .expect("encode")
+            .len()
+            + emls_codec::Encode::to_bytes(&node.signature_key)
+                .expect("encode")
+                .len()
+            + emls_codec::Encode::to_bytes(&node.credential)
+                .expect("encode")
+                .len()
+            + emls_codec::Encode::to_bytes(&node.capabilities)
+                .expect("encode")
+                .len();
+        assert_eq!(good[source_at], 2, "the Update discriminant");
+
+        for bad in [0u8, 4, 255] {
+            let mut broken = good.clone();
+            broken[source_at] = bad;
+            assert!(
+                emls_codec::decode_exact::<LeafNode>(&broken).is_err(),
+                "leaf_node_source {bad} is not one of the select's cases"
+            );
+        }
+    }
+
+    /// Each of the three sources round-trips, the two that carry a
+    /// field included.
+    #[test]
+    fn every_leaf_node_source_round_trips() {
+        use ::emls::messages::{LeafNode, LeafNodeSourceData, Lifetime};
+
+        for source in [
+            LeafNodeSourceData::KeyPackage(Lifetime {
+                not_before: 7,
+                not_after: 11,
+            }),
+            LeafNodeSourceData::Update,
+            LeafNodeSourceData::Commit(vec![9; 32]),
+        ] {
+            let node = spec_leaf_node(source.clone());
+            let encoded = emls_codec::Encode::to_bytes(&node).expect("encode");
+            let decoded: LeafNode = emls_codec::decode_exact(&encoded).expect("decode");
+
+            assert_eq!(decoded.source, source);
+            assert_eq!(decoded, node);
+            assert_eq!(
+                emls_codec::Encode::to_bytes(&decoded).expect("re-encode"),
+                encoded
+            );
+        }
+    }
+
+    /// Every prefix of a KeyPackage short of the whole is refused, and
+    /// so is every extra byte after it.
+    #[test]
+    fn a_key_package_is_refused_unless_it_is_exactly_whole() {
+        let encoded = spec_key_package();
+        KeyPackage::tls_deserialize_exact(&encoded).expect("the whole decodes");
+
+        for cut in 0..encoded.len() {
+            assert!(
+                KeyPackage::tls_deserialize_exact(&encoded[..cut]).is_err(),
+                "a KeyPackage truncated to {cut} bytes must be refused"
+            );
+        }
+
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(KeyPackage::tls_deserialize_exact(&trailing).is_err());
+    }
+
+    /// A `ParentNode` is the three fields RFC 9420 §7.1 names, in that
+    /// order and at those widths, against bytes written out by hand.
+    ///
+    /// A re-encode cannot show this and neither can OpenMLS: its
+    /// `ParentNode` accessors are `pub(crate)`, so only the bytes are
+    /// comparable, and bytes agree with a wrong reading that is
+    /// self-consistent. `unmerged_leaves` as `uint16` instead of
+    /// `uint32` reads `[1, 2]` back as `[0x00010002]` and re-encodes
+    /// identically; swapping the two `opaque<V>` fields is invisible the
+    /// same way. Written out by hand, both show.
+    #[test]
+    fn a_parent_node_is_its_three_fields_at_their_widths() {
+        let parent = ::emls::messages::ParentNode {
+            encryption_key: vec![9; 4],
+            parent_hash: vec![8; 2],
+            unmerged_leaves: vec![::emls::tree::LeafIndex(1), ::emls::tree::LeafIndex(2)],
+        };
+
+        #[rustfmt::skip]
+        let expected = [
+            // HPKEPublicKey encryption_key: opaque<V>, 4 bytes.
+            0x04, 0x09, 0x09, 0x09, 0x09,
+            // opaque parent_hash<V>, 2 bytes.
+            0x02, 0x08, 0x08,
+            // uint32 unmerged_leaves<V>: 8 bytes of content, two uint32.
+            0x08,
+            0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x02,
+        ];
+
+        assert_eq!(
+            emls_codec::Encode::to_bytes(&parent).expect("encode"),
+            expected,
+            "the encoding is the one §7.1 writes"
+        );
+        assert_eq!(
+            emls_codec::decode_exact::<::emls::messages::ParentNode>(&expected).expect("decode"),
+            parent,
+            "and reading those bytes gives the fields back"
+        );
+    }
+
+    /// The `ComponentsList` mimid writes is the same bytes as OpenMLS's.
+    ///
+    /// Worth a test of its own because nothing else would notice: the
+    /// list goes into `app_components` inside the group's own state, so
+    /// a difference here would be written into groups and read back by
+    /// the same wrong code, and would show only against another
+    /// implementation.
+    #[test]
+    fn a_components_list_is_the_same_bytes_as_openmls_writes() {
+        use ::emls::messages::ComponentId;
+        use emls_extensions::ComponentsList;
+
+        for ids in [vec![], vec![1u16], vec![1, 2, 0xf00d]] {
+            let mine = emls_codec::Encode::to_bytes(&ComponentsList(
+                ids.iter().copied().map(ComponentId).collect(),
+            ))
+            .expect("encode");
+            let theirs = openmls::component::ComponentsList::new(ids.clone())
+                .tls_serialize_detached()
+                .expect("encode");
+
+            assert_eq!(mine, theirs, "for {ids:?}");
+            assert_eq!(
+                emls_codec::decode_exact::<ComponentsList>(&theirs)
+                    .expect("mimid reads what OpenMLS wrote")
+                    .0
+                    .into_iter()
+                    .map(|id| id.0)
+                    .collect::<Vec<_>>(),
+                ids
+            );
+        }
+    }
+
+    /// A `ComponentsList` is refused unless it is exactly one whole
+    /// list.
+    #[test]
+    fn a_components_list_is_refused_unless_it_is_exactly_whole() {
+        use ::emls::messages::ComponentId;
+        use emls_extensions::ComponentsList;
+
+        let encoded =
+            emls_codec::Encode::to_bytes(&ComponentsList(vec![ComponentId(1), ComponentId(2)]))
+                .expect("encode");
+
+        for at in 0..encoded.len() {
+            assert!(
+                emls_codec::decode_exact::<ComponentsList>(&encoded[..at]).is_err(),
+                "a list truncated to {at} bytes must not read"
+            );
+        }
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(emls_codec::decode_exact::<ComponentsList>(&trailing).is_err());
+    }
+
+    /// A LeafNode with no `app_data_dictionary`, or a malformed one, has
+    /// no entries rather than failing to read: [`crate::backend::AppData`]'s
+    /// rule, so that one member's bad leaf is not a refusal for the group.
+    #[test]
+    fn a_leaf_with_no_dictionary_or_a_bad_one_has_no_entries() {
+        use crate::backend::AppData as _;
+        use ::emls::messages::{Extension, ExtensionType, Extensions, LeafNodeSourceData};
+
+        let mut leaf = spec_leaf_node(LeafNodeSourceData::Update);
+        assert_eq!(
+            leaf_dictionary(&leaf.extensions).app_data_ids(),
+            Vec::<u16>::new()
+        );
+
+        let of = |body: Vec<u8>| {
+            Extensions(vec![Extension {
+                extension_type: ExtensionType(emls_extensions::APP_DATA_DICTIONARY.0),
+                extension_data: body,
+            }])
+        };
+
+        for bad in [
+            // Out of order, which §4.6 forbids.
+            dictionary(&[(4, b"four".as_slice()), (1, b"one")]),
+            // Truncated.
+            vec![0xff],
+        ] {
+            leaf.extensions = of(bad);
+            assert_eq!(
+                leaf_dictionary(&leaf.extensions).app_data_ids(),
+                Vec::<u16>::new()
+            );
+            assert_eq!(leaf_dictionary(&leaf.extensions).app_data(4), None);
+        }
+
+        leaf.extensions = of(dictionary(&[(1, b"one".as_slice())]));
+        assert_eq!(leaf_dictionary(&leaf.extensions).app_data_ids(), vec![1]);
+        assert_eq!(
+            leaf_dictionary(&leaf.extensions).app_data(1),
+            Some(b"one".as_slice())
+        );
+    }
+
+    /// mls-extensions-11 §4.6's two MUSTs, checked against a second
+    /// reader: OpenMLS refuses the same bytes mimid does.
+    ///
+    /// `tests/wire_hand_encoded.rs` pins what mimid refuses, against a
+    /// hand-encoded fixture. This is the other half, and the half a
+    /// fixture cannot give: that the rule mimid enforces is the rule
+    /// another implementation reads out of the same draft, rather than
+    /// mimid being stricter or looser on its own.
+    #[test]
+    fn openmls_refuses_the_dictionaries_mimid_refuses() {
+        for (bad, what) in [
+            (
+                dictionary(&[(4, b"four".as_slice()), (1, b"one")]),
+                "out of order",
+            ),
+            (
+                dictionary(&[(4, b"first".as_slice()), (4, b"second")]),
+                "a repeated component_id",
+            ),
+        ] {
+            assert!(
+                crate::wire::AppDataDictionary::tls_deserialize_exact(&bad).is_err(),
+                "mimid refuses {what}"
+            );
+            assert!(
+                openmls::extensions::AppDataDictionary::tls_deserialize_exact(&bad).is_err(),
+                "and OpenMLS refuses {what} too, so the two agree"
+            );
+        }
+    }
+
+    /// A KeyPackage's own extensions are not its LeafNode's, which is
+    /// what `last_resort_key_package` depends on (mls-extensions-11
+    /// §6.4.2): it is a KeyPackage extension.
+    #[test]
+    fn a_key_packages_extensions_are_not_its_leaf_nodes() {
+        use ::emls::messages::{Extension, ExtensionType, Extensions};
+
+        let encoded = spec_key_package();
+        let mut package: ::emls::messages::KeyPackage = crate::wire::emls_registry()
+            .decode(&encoded)
+            .expect("the fixture decodes");
+
+        let of = |body: Vec<u8>| {
+            Extensions(vec![Extension {
+                extension_type: ExtensionType(emls_extensions::APP_DATA_DICTIONARY.0),
+                extension_data: body,
+            }])
+        };
+
+        package.leaf_node.extensions = of(dictionary(&[(4, b"leaf".as_slice())]));
+        assert_eq!(
+            read_dictionary(&package.extensions),
+            Vec::new(),
+            "a dictionary on the leaf is not the KeyPackage's"
+        );
+
+        package.extensions = of(dictionary(&[(4, b"package".as_slice())]));
+        assert_eq!(
+            read_dictionary(&package.extensions)
+                .into_iter()
+                .find(|(id, _)| *id == 4)
+                .map(|(_, data)| data),
+            Some(b"package".to_vec())
+        );
+    }
+
+    /// Each list of a `Capabilities` is the one the RFC puts at that
+    /// position, checked against a second reader.
+    ///
+    /// A round trip cannot show this. The five lists are all
+    /// `uint16 v<V>`, so swapping two of them decodes and re-encodes
+    /// to byte-identical output and every fixture still passes; only
+    /// comparing field by field with a reader that was written
+    /// separately can tell. Each list here carries a different value
+    /// so that a swap moves one.
+    #[test]
+    fn each_capabilities_list_is_the_one_the_rfc_puts_there() {
+        use ::emls::messages::{
+            Capabilities, CipherSuite, CredentialType, ExtensionType, ProposalType, ProtocolVersion,
+        };
+
+        let mine = Capabilities {
+            versions: vec![ProtocolVersion(0x0101)],
+            cipher_suites: vec![CipherSuite(0x0202)],
+            extensions: vec![ExtensionType(0x0303)],
+            proposals: vec![ProposalType(0x0404)],
+            credentials: vec![CredentialType(0x0505)],
+        };
+        let encoded = emls_codec::Encode::to_bytes(&mine).expect("encode");
+
+        let theirs = openmls::prelude::Capabilities::tls_deserialize_exact(&encoded)
+            .expect("OpenMLS reads the capabilities mimid wrote");
+
+        // ProtocolVersion and VerifiableCiphersuite offer no u16
+        // conversion, so these two are compared as they encode.
+        assert_eq!(
+            theirs.versions().tls_serialize_detached().expect("encode"),
+            emls_codec::Encode::to_bytes(&mine.versions).expect("encode")
+        );
+        assert_eq!(
+            theirs
+                .ciphersuites()
+                .tls_serialize_detached()
+                .expect("encode"),
+            emls_codec::Encode::to_bytes(&mine.cipher_suites).expect("encode")
+        );
+        assert_eq!(
+            theirs
+                .extensions()
+                .iter()
+                .map(|v| ExtensionType(u16::from(*v)))
+                .collect::<Vec<_>>(),
+            mine.extensions
+        );
+        assert_eq!(
+            theirs
+                .proposals()
+                .iter()
+                .map(|v| ProposalType(u16::from(*v)))
+                .collect::<Vec<_>>(),
+            mine.proposals
+        );
+        assert_eq!(
+            theirs
+                .credentials()
+                .iter()
+                .map(|v| CredentialType(u16::from(*v)))
+                .collect::<Vec<_>>(),
+            mine.credentials
+        );
+    }
+
+    /// Each list of a `RequiredCapabilities` likewise, for the same
+    /// reason: three lists of the same type, distinguishable only
+    /// against a second reader.
+    #[test]
+    fn each_required_capabilities_list_is_the_one_the_rfc_puts_there() {
+        use ::emls::messages::{CredentialType, ExtensionType, ProposalType};
+
+        let mine = ::emls::messages::RequiredCapabilities {
+            extension_types: vec![ExtensionType(0x0303)],
+            proposal_types: vec![ProposalType(0x0404)],
+            credential_types: vec![CredentialType(0x0505)],
+        };
+        let encoded = emls_codec::Encode::to_bytes(&mine).expect("encode");
+
+        let theirs =
+            openmls::extensions::RequiredCapabilitiesExtension::tls_deserialize_exact(&encoded)
+                .expect("OpenMLS reads the required capabilities mimid wrote");
+
+        assert_eq!(
+            theirs
+                .extension_types()
+                .iter()
+                .map(|v| ExtensionType(u16::from(*v)))
+                .collect::<Vec<_>>(),
+            mine.extension_types
+        );
+        assert_eq!(
+            theirs
+                .proposal_types()
+                .iter()
+                .map(|v| ProposalType(u16::from(*v)))
+                .collect::<Vec<_>>(),
+            mine.proposal_types
+        );
+        assert_eq!(
+            theirs
+                .credential_types()
+                .iter()
+                .map(|v| CredentialType(u16::from(*v)))
+                .collect::<Vec<_>>(),
+            mine.credential_types
+        );
+    }
+
+    /// emls and OpenMLS read the same bytes as the same structures.
+    ///
+    /// The point of bead mimid-xhtb.11.1 is to stop decoding through
+    /// OpenMLS, not to start disagreeing with it. This pins the
+    /// structures mimid now decodes through against the library they
+    /// replaced, on the way past; `tests/wire_mlswg.rs` does the same
+    /// against the working group's own vectors, which is the check
+    /// that outlives OpenMLS being here at all.
+    #[test]
+    fn openmls_reads_these_structures_the_same_way() {
+        let encoded = spec_key_package();
+        let theirs = openmls::key_packages::KeyPackageIn::tls_deserialize_exact(&encoded)
+            .expect("OpenMLS reads the KeyPackage mimid wrote");
+        assert_eq!(
+            theirs.tls_serialize_detached().expect("re-encode"),
+            encoded,
+            "and re-encodes it to the same bytes"
+        );
+
+        // Field by field, not only as a round trip: a LeafNode's
+        // `encryption_key` and `signature_key` are both `opaque<V>`,
+        // so swapping them round-trips to identical bytes and only a
+        // second reader can tell them apart.
+        let mine: ::emls::messages::KeyPackage = crate::wire::emls_registry()
+            .decode(&encoded)
+            .expect("decode");
+        let leaf = theirs.unverified_credential();
+        assert_eq!(
+            leaf.signature_key.as_slice(),
+            mine.leaf_node.signature_key.as_slice(),
+            "the signature key is the second field of a LeafNode, not the first"
+        );
+        assert_ne!(
+            leaf.signature_key.as_slice(),
+            mine.leaf_node.encryption_key.as_slice(),
+            "and the fixture's two keys differ, so that assertion can fail"
+        );
+        let (_, content) = credential_parts(&mine.leaf_node.credential).expect("the credential");
+        assert_eq!(
+            leaf.credential.serialized_content(),
+            content,
+            "and the credential follows them both"
+        );
+
+        let credential = emls_codec::Encode::to_bytes(&::emls::messages::Credential::Basic {
+            identity: b"mimi://a.example/u/alice".to_vec(),
+        })
+        .expect("encode");
+        let theirs = openmls::credentials::Credential::tls_deserialize_exact(&credential)
+            .expect("OpenMLS reads the credential");
+        assert_eq!(theirs.serialized_content(), b"mimi://a.example/u/alice");
     }
 }

@@ -86,7 +86,6 @@ use mls_didwebvh::{
     CodePoints, DecodeError, DidWebvhCredential, DidWebvhHeads, LogError, VerifiedLog,
 };
 use openmls::prelude::{Credential, CredentialType};
-use tls_codec::{Deserialize, Serialize};
 
 use crate::ComponentId;
 use crate::backend::{
@@ -95,7 +94,7 @@ use crate::backend::{
 };
 use crate::identity::APP_COMPONENTS;
 use crate::member::AppDataUpdate;
-use crate::wire::rfc9420::spec::ComponentsList;
+use emls_extensions::ComponentsList;
 
 mod cache;
 
@@ -188,8 +187,8 @@ fn listed_components(group: &dyn AppData) -> Result<Vec<u16>, DidWebvhError> {
     group
         .app_data(APP_COMPONENTS)
         .map(|data| {
-            ComponentsList::tls_deserialize_exact(data)
-                .map(|list| list.component_ids)
+            emls_codec::decode_exact::<ComponentsList>(data)
+                .map(|list| list.0.into_iter().map(|id| id.0).collect())
                 .map_err(|_| DidWebvhError::HeadsNotListed)
         })
         .transpose()
@@ -248,9 +247,10 @@ pub(crate) fn record_updates(
         ids.push(component_id);
         updates.push(AppDataUpdate::Update {
             component_id: APP_COMPONENTS,
-            update: ComponentsList { component_ids: ids }
-                .tls_serialize_detached()
-                .map_err(|_| invalid("app_components"))?,
+            update: emls_codec::Encode::to_bytes(&ComponentsList(
+                ids.into_iter().map(::emls::messages::ComponentId).collect(),
+            ))
+            .map_err(|_| invalid("app_components"))?,
         });
     }
     updates.push(AppDataUpdate::Update {
@@ -729,7 +729,9 @@ pub fn key_package_lists_record(
     };
     !required
         .credential_types
-        .contains(&code_points.credential_type())
+        .contains(&::emls::messages::CredentialType(
+            code_points.credential_type(),
+        ))
         || info
             .app_components()
             .contains(&code_points.heads_component())
@@ -990,14 +992,13 @@ mod tests {
     /// group that required nothing.
     #[test]
     fn a_malformed_app_components_list_is_an_error_not_an_empty_list() {
-        use crate::wire::rfc9420::spec::{AppDataDictionary, ComponentData, ComponentsList};
+        use ::emls::messages::ComponentId;
+        use emls_extensions::ComponentsList;
 
-        let of = |data: Vec<u8>| AppDataDictionary {
-            component_data: vec![ComponentData {
-                component_id: APP_COMPONENTS,
-                data: data.into(),
-            }],
-        };
+        // `Vec<(ComponentId, Vec<u8>)>` is the `AppData` a test builds
+        // by hand (`crate::backend`); the dictionary type is not needed
+        // to stand one up.
+        let of = |data: Vec<u8>| vec![(APP_COMPONENTS, data)];
 
         assert!(
             matches!(
@@ -1008,15 +1009,14 @@ mod tests {
         );
 
         assert_eq!(
-            listed_components(&AppDataDictionary::default()).expect("no entry is no requirement"),
+            listed_components(&Vec::<(crate::ComponentId, Vec<u8>)>::new())
+                .expect("no entry is no requirement"),
             Vec::<u16>::new()
         );
 
-        let listed = ComponentsList {
-            component_ids: vec![CP.heads_component()],
-        }
-        .tls_serialize_detached()
-        .expect("encode");
+        let listed =
+            emls_codec::Encode::to_bytes(&ComponentsList(vec![ComponentId(CP.heads_component())]))
+                .expect("encode");
         assert_eq!(
             listed_components(&of(listed)).expect("a well-formed list reads"),
             vec![CP.heads_component()]
