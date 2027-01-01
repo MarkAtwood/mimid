@@ -1,0 +1,25 @@
+{
+  "id": "mimid-039p.1",
+  "title": "Decide whether to yank mimid's 0.0.1 placeholder crates",
+  "description": "One question for Mark: yank mimid's eight 0.0.1 releases from\ncrates.io, or leave them live?\n\nWHY IT IS ASKED\n\nmimid-039p fixed the packaging for future releases (commit 5563285f).\nIt does not touch what is already published, and what is already\npublished has the same defect: each 0.0.1 asserts\nlicense = \"Apache-2.0\" in its manifest and ships neither the licence\nnor the notice, which Apache-2.0 §4(d) requires to travel with the\ndistribution.\n\nWHAT IS ACTUALLY UP THERE, read rather than assumed\n\nDownloaded from static.crates.io and listed:\n\n  mimi-mls-0.0.1/Cargo.lock\n  mimi-mls-0.0.1/Cargo.toml\n  mimi-mls-0.0.1/Cargo.toml.orig\n  mimi-mls-0.0.1/README.md\n  mimi-mls-0.0.1/src/lib.rs\n\nsrc/lib.rs is three lines of #![no_std] and a doc comment saying \"This\nis an early 0.0.x release. The implementation lives in mimid\", with\nthe repository link. The description field says \"(early placeholder)\".\nmls-didwebvh is the same shape. These are name reservations, not\nreleases of the implementation.\n\nTHE TWO READINGS\n\nLeave them live. Yanking breaks any lockfile that pins the reserved\nname, and withdraws no implementation, because none was ever\npublished: the only copyrightable content in the package is a\nthree-line file and a README that both point at the repository, where\nthe licence and notice are. The §4(d) exposure is close to nominal.\n\nYank them. The manifest makes a licence claim the package does not\nhonour, and the cheapest way to stop making it is to stop\ndistributing. Nobody is known to depend on these, so the lockfile\nargument may be worth nothing. A yank does not delete the crate or\nfree the name; it only stops new resolutions from choosing that\nversion, so the reservation survives it.\n\nPRECEDENT, WHICH IS NOT BINDING HERE\n\nThe emls agent reports that Mark faced this for emls-didwebvh-verify\n0.3.0 and 0.4.0 and chose to leave them live rather than yank. Those\ncrates ship a real implementation, so the §4(d) exposure there is\nstrictly larger than mimid's, and the decision still went to leaving\nthem. That points the same way for mimid but is Mark's to make again;\nan agent should not carry it over, and the peer said as much when\nreporting it.\n\nWHAT HAPPENS EITHER WAY\n\nNothing is blocked on the answer. The fix for the next real publish is\ncommitted and a test in mimid-test-rules fails if a publishable crate\nstops packaging the three files. This bead is only about the eight\nversions already on crates.io.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2027-01-01T00:12:44.411618607Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2027-01-01T00:12:44.411618607Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-039p.1",
+      "depends_on_id": "mimid-039p",
+      "type": "parent-child",
+      "created_at": "2027-01-01T00:12:44.479262321Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}
