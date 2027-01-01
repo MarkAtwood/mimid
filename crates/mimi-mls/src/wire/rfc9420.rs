@@ -108,20 +108,18 @@ impl Deserialize for Credential {
     }
 }
 
-opaque_wire_type! {
+emls_wire_type! {
     /// RFC 9420 §7.6: `HPKECiphertext`.
-    HPKECiphertext => spec::HpkeCiphertext
+    HPKECiphertext => ::emls::emls_crypto::HpkeCiphertext
 }
 
 impl HPKECiphertext {
-    /// This value as OpenMLS's type, rebuilt from the bytes it keeps.
-    pub(crate) fn as_openmls(&self) -> openmls_traits::types::HpkeCiphertext {
-        let mut reader = self.as_bytes();
-        // Cannot fail: an `opaque_wire_type!` value is built only by
-        // `decode_canonical`, so the stored bytes decoded as an
+    /// This value as emls's type, rebuilt from the bytes it keeps.
+    pub(crate) fn as_emls(&self) -> ::emls::emls_crypto::HpkeCiphertext {
+        // Cannot fail: an `emls_wire_type!` value is built only by
+        // `decode_emls`, so the stored bytes decoded as emls's
         // `HpkeCiphertext` once already and decode again.
-        openmls_traits::types::HpkeCiphertext::tls_deserialize(&mut reader)
-            .expect("the stored bytes decoded once already")
+        emls_codec::decode_exact(self.as_bytes()).expect("the stored bytes decoded once already")
     }
 
     /// The `kem_output` and `ciphertext` of RFC 9420 §7.6, split out of
@@ -886,27 +884,18 @@ impl Deserialize for ContentType {
 }
 
 impl ContentType {
-    /// This content type as the MLS backend's. Private so the backend's
-    /// type does not enter the public API.
-    pub(crate) fn to_openmls(self) -> openmls::framing::ContentType {
+    /// This content type as emls's. Private so emls's type does not
+    /// enter the public API.
+    pub(crate) fn to_emls(self) -> ::emls::messages::ContentType {
         match self {
-            Self::Application => openmls::framing::ContentType::Application,
-            Self::Proposal => openmls::framing::ContentType::Proposal,
-            Self::Commit => openmls::framing::ContentType::Commit,
-        }
-    }
-
-    /// The MLS backend's content type as this crate's.
-    pub(crate) fn from_openmls(content_type: openmls::framing::ContentType) -> Self {
-        match content_type {
-            openmls::framing::ContentType::Application => Self::Application,
-            openmls::framing::ContentType::Proposal => Self::Proposal,
-            openmls::framing::ContentType::Commit => Self::Commit,
+            Self::Application => ::emls::messages::ContentType::Application,
+            Self::Proposal => ::emls::messages::ContentType::Proposal,
+            Self::Commit => ::emls::messages::ContentType::Commit,
         }
     }
 
     /// emls's content type as this crate's.
-    fn from_emls(content_type: emls::messages::ContentType) -> Self {
+    pub(crate) fn from_emls(content_type: emls::messages::ContentType) -> Self {
         match content_type {
             emls::messages::ContentType::Application => Self::Application,
             emls::messages::ContentType::Proposal => Self::Proposal,

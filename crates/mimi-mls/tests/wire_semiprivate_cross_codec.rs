@@ -1,10 +1,14 @@
-//! One fixture, both codecs: mimi-mls's `SemiPrivateMessage` and
+//! One fixture, two codecs: mimi-mls's `SemiPrivateMessage` and
 //! openmls's must agree, field for field and byte for byte.
 //!
-//! Written before `wire::SemiPrivateMessage` becomes a wrapper over
-//! openmls's (bead mimid-1wgh.4.79.11). While there are two codecs this
-//! is the only thing that catches them drifting apart; once there is
-//! one, it proves the wrapper did not change what the bytes mean.
+//! Written while mimid had a codec of its own (bead
+//! mimid-1wgh.4.79.11), kept when that became a wrapper over openmls's,
+//! and kept again now the wrapper is over emls-semiprivate's (bead
+//! mimid-xhtb.11.6.4). openmls is the independent oracle throughout:
+//! what the test proves has changed from "mimid's codec agrees with
+//! openmls's" to "emls's does", and the fixture is hand-encoded from
+//! semiprivatemessage-08 §3.1, so neither library is the source of the
+//! expected bytes.
 
 #![forbid(unsafe_code)]
 
