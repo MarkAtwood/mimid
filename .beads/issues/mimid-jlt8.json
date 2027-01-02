@@ -1,0 +1,15 @@
+{
+  "id": "mimid-jlt8",
+  "title": "agent: the connection-cap test reads the count before the daemon gives the place back",
+  "description": "Seen 2027-01-01, once in twelve full workspace runs (run 5):\n\n  FAIL [1.474s] mimid-agent::connection_cap\n  one_user_at_the_cap_is_refused_and_another_is_not\n\n  panicked at crates/mimid-agent/tests/connection_cap.rs:176:\n  assertion failed:\n  daemon.alice.connections().open() \u003c MAX_CONNECTIONS_PER_USER\n\nA TEST BUG, AND THE COMMENT ABOVE IT WAS THE GIVEAWAY. Line 172 read\n\"QUIT: the daemon gives the place back before it closes the socket.\"\nThe implementation says the opposite, deliberately and in writing.\nmimid-agent-irc's conn.rs shut_down awaits write.shutdown() and only\nthen drops `held`, and its doc says the guard \"is dropped only once\nthe shutdown has settled, so the connection counts until its\ntransport is gone\". The close the test's client observes is what that\nshutdown wrote, so the decrement is ordered AFTER the client can see\nthe close. The test asserted an ordering the product inverts on\npurpose.\n\nIt passed almost always because the guard's drop normally lands\nbefore the test's next line reads the count. That is a race the test\nwins nearly every time, which is why it took 22 full runs to see it\nlose once.\n\nFIXED by waiting instead of asserting: below_cap(\u0026daemon.alice).await,\nwhich waits on the connection count's watch channel. That is not a\nweakening to make a flake go away -- it is the idiom the same test\nalready uses three times in the eleven lines below, for the three\nother ways a connection goes (a drop without a word, a closed\nWebSocket, and the next one). Line 176 was the only one of the four\nthat read the count immediately, which is what marks it as an\noversight rather than a deliberately stricter check. The comment is\ncorrected too, since it asserted the opposite of shut_down's\ncontract and would have misled the next reader.\n\nNOT RELATED to the hangs in mimid-2rmh despite being found in the\nsame runs: this one fails in 1.5s with a clear assertion, and its\nmechanism is fully explained.\n",
+  "notes": "FIXED 2027-01-02: the test waits on the connection watch channel with\nbelow_cap, as its three neighbours already did, and the comment now says\nwhat conn.rs's shut_down actually does.",
+  "status": "closed",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2027-01-02T03:37:54.740630658Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2027-01-02T08:33:58.502580981Z",
+  "closed_at": "2027-01-02T08:33:58.502580981Z",
+  "close_reason": "Closed"
+}

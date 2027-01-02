@@ -169,11 +169,16 @@ async fn one_user_at_the_cap_is_refused_and_another_is_not() {
     let bob_socket = websocket(&base, &bob.password).await.unwrap();
     assert_eq!(daemon.bob().connections().open(), 2);
 
-    // QUIT: the daemon gives the place back before it closes the socket.
+    // QUIT: the place comes back after the socket closes, not before.
+    // `shut_down` drops the guard only once the transport shutdown has
+    // settled, so that a connection counts until its transport is gone
+    // (mimid-agent-irc conn.rs), and the close this client sees is what
+    // that shutdown wrote. So seeing the close says nothing yet about
+    // the count: wait for it, as the three drops below do.
     let mut quitting = ircs.pop().unwrap();
     quitting.send("QUIT :bye").await;
     assert!(quitting.closes().await);
-    assert!(daemon.alice.connections().open() < MAX_CONNECTIONS_PER_USER);
+    below_cap(&daemon.alice).await;
     ircs.push(registered(irc, &alice.password, "alice").await);
 
     // An IRC connection dropped without a word.
