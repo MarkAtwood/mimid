@@ -851,7 +851,7 @@ impl Store {
         // The self-state registers a delivery changed commit with its
         // records and its acknowledgement, or none of them do and the
         // delivery comes again, to merge again (self_state::receive).
-        let mut self_state = self.self_state();
+        let self_state = self.self_state();
         let saved = match delivered {
             Some((agent, receipt)) => file.save_with(prepared, |tx, path| {
                 crate::db::write_self_state(tx, path, user, &self_state)?;
@@ -872,8 +872,7 @@ impl Store {
             // Committed: the marks are spent, and the state now holds
             // what this database holds.
             marks.kept();
-            self.state().saved_to(id);
-            self_state.written()
+            mark_saved(self_state, &self.state, id);
         })
     }
 
@@ -1526,6 +1525,13 @@ impl Store {
     /// The self-state registers (crate::self_state::merge), as merged
     /// so far: what the self room has brought this device
     /// (docs/design/self-room.md §5).
+    ///
+    /// Where a caller holds this and [`Store::state`] at once, the
+    /// records come first and these after; never the other way round.
+    /// The two were taken in opposite orders by a save and by a sync
+    /// round until 2027-01-02, and deadlocked about one full test run
+    /// in five (bead mimid-2rmh). Where only one is needed, take only
+    /// one: most callers here hold these for a statement.
     pub fn self_state(&self) -> MutexGuard<'_, crate::self_state::merge::SelfStateTable> {
         self.self_state
             .lock()
@@ -1533,6 +1539,11 @@ impl Store {
     }
 
     /// The records, locked. Never hold the guard across an await.
+    ///
+    /// First of the store's locks: a caller that also needs the
+    /// self-state registers ([`Store::self_state`]) takes this one
+    /// before them, and the file's lock after this one is let go
+    /// (`Store::write`). Bead mimid-2rmh is what an inversion costs.
     pub fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1688,6 +1699,31 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Marks a committed save on the two tables it wrote: the self-state
+/// registers, then the records, with the registers let go in between.
+///
+/// The guard comes in by value so that the compiler keeps that order
+/// rather than a comment. [`Store::migrate_to_self_room`] holds the
+/// records while it waits for the registers, so a save that held the
+/// registers while it waited for the records deadlocked against a sync
+/// round -- every worker then piling up behind the records, which stops
+/// the runtime serving anything at all -- at about one full test run in
+/// five (bead mimid-2rmh).
+///
+/// Neither mark is read through the other (`written` clears the
+/// registers' changed set, `saved_to` names the database the records
+/// came from) and the whole of a save runs under the write gate's turn,
+/// so no other save sees the moment between them.
+fn mark_saved(
+    mut self_state: MutexGuard<'_, crate::self_state::merge::SelfStateTable>,
+    records: &Mutex<State>,
+    id: u64,
+) {
+    self_state.written();
+    drop(self_state);
+    lock(records).saved_to(id);
+}
+
 /// The blob ids `attachments` name.
 pub(crate) fn blobs_of(attachments: &[crate::record::Attachment]) -> BTreeSet<String> {
     attachments.iter().map(|a| a.blob_id.clone()).collect()
@@ -1797,6 +1833,68 @@ mod tests {
         assert!(
             lock(&state).take_dirty(None).0.is_empty(),
             "the save committed: its keys are spent, not owed back"
+        );
+    }
+
+    /// [`mark_saved`] lets the self-state registers go before it asks
+    /// for the records, so a sync round that holds the records while it
+    /// waits for the registers (`Store::migrate_to_self_room`) cannot
+    /// deadlock against a save (bead mimid-2rmh).
+    ///
+    /// Tested on the two mutexes rather than through a save because the
+    /// deadlock needs a save's tail to meet a sync round between two
+    /// acquisitions, and from outside the store that interleaving can
+    /// only be waited for. To see it fail, put `saved_to` back inside
+    /// the guard's scope in [`mark_saved`].
+    #[test]
+    fn a_save_lets_the_self_state_registers_go_before_it_marks_the_records() {
+        use std::sync::mpsc;
+
+        let registers = Arc::new(Mutex::new(
+            crate::self_state::merge::SelfStateTable::default(),
+        ));
+        let records = Arc::new(Mutex::new(State::new("mimi://a.example/u/bob")));
+        // The records, held as a sync round holds them while it waits
+        // for the registers.
+        let held = lock(&records);
+
+        let (took, taken) = mpsc::channel();
+        let saving = std::thread::spawn({
+            let registers = Arc::clone(&registers);
+            let records = Arc::clone(&records);
+            move || {
+                let guard = lock(&registers);
+                took.send(()).expect("the test is still waiting");
+                mark_saved(guard, &records, 7);
+            }
+        });
+        // The save has the registers: whatever it does with them next is
+        // what this test is about.
+        taken.recv().expect("the save took the registers");
+
+        let (got, reached) = mpsc::channel();
+        let probing = std::thread::spawn({
+            let registers = Arc::clone(&registers);
+            move || {
+                let _registers = lock(&registers);
+                // Ignored: with the bound already past, the test has
+                // gone and this would panic a second thread over it.
+                let _ = got.send(());
+            }
+        });
+        // The bound is the failure, not a wait for an event: deadlocked,
+        // nothing ever reports, and this says so in seconds rather than
+        // hanging the run to nextest's ten-minute kill (bead mimid-gn1w).
+        reached
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the save let the registers go while the records were held");
+
+        drop(held);
+        saving.join().expect("the save finished");
+        probing.join().expect("the probe finished");
+        assert!(
+            lock(&records).take_dirty(Some(7)).1,
+            "the records were marked as the database's"
         );
     }
 }
