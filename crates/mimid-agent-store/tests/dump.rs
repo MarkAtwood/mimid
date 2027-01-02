@@ -43,7 +43,7 @@ fn agent(dir: &Path) -> PathBuf {
         mimid_agent_core::users::ensure(&rusqlite::Connection::open(&path).unwrap(), BOB, "token")
             .unwrap();
     let mut database = Database::open(&path, &user).unwrap();
-    database.save(&State::new(BOB)).unwrap();
+    database.save(&mut State::new(BOB)).unwrap();
     drop(database);
     let credentials = Credentials::open(&path, &user).unwrap();
     tokio::runtime::Builder::new_current_thread()

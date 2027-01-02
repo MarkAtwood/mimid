@@ -226,16 +226,16 @@ fn populated() -> State {
 fn the_catalogue_reads_back_as_written() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mimid.sqlite");
-    let state = populated();
+    let mut state = populated();
     let mut db = open(&path);
-    db.save(&state).unwrap();
+    db.save(&mut state).unwrap();
     drop(db);
     let mut db = open(&path);
-    let loaded = db.load(BOB).unwrap().unwrap();
+    let mut loaded = db.load(BOB).unwrap().unwrap();
     assert_eq!(loaded.catalogue, state.catalogue);
     assert_eq!(shape(&loaded).len(), 2);
     // A save of what was loaded writes nothing.
-    assert_eq!(db.save(&loaded).unwrap(), 0);
+    assert_eq!(db.save(&mut loaded).unwrap(), 0);
 
     // Each table holds what §4.1 says, in its columns.
     let sql = rusqlite::Connection::open(&path).unwrap();
@@ -289,10 +289,10 @@ fn a_forgotten_or_evicted_room_leaves_no_row() {
     let path = dir.path().join("mimid.sqlite");
     let mut state = populated();
     let mut db = open(&path);
-    db.save(&state).unwrap();
+    db.save(&mut state).unwrap();
     assert_eq!(state.catalogue.forget(&room_uri(1)), Some(room_uri(1)));
     assert_eq!(state.catalogue.forget(&room_uri(1)), None);
-    db.save(&state).unwrap();
+    db.save(&mut state).unwrap();
     let sql = rusqlite::Connection::open(&path).unwrap();
     for table in [
         "catalogue_rooms",
@@ -583,7 +583,7 @@ fn deleting_the_message_leaves_its_sightings() {
         add(&mut state, linked(&linked_room, n as u64, &key)).unwrap();
     }
     let mut db = open(&path);
-    db.save(&state).unwrap();
+    db.save(&mut state).unwrap();
     let before = shape(&state);
 
     assert!(state.delete_message("M0").is_some());
@@ -592,7 +592,7 @@ fn deleting_the_message_leaves_its_sightings() {
     assert!(state.remove_room("R").is_some());
     assert!(state.messages().is_empty());
     assert_eq!(shape(&state), before);
-    db.save(&state).unwrap();
+    db.save(&mut state).unwrap();
     let mut db = open(&path);
     let loaded = db.load(BOB).unwrap().unwrap();
     assert_eq!(shape(&loaded), before);
@@ -681,7 +681,7 @@ fn rows_that_break_a_rule_are_refused_at_load() {
                 },
             ))
             .unwrap();
-        open(&path).save(&state).unwrap();
+        open(&path).save(&mut state).unwrap();
         rusqlite::Connection::open(&path)
             .unwrap()
             .execute_batch(sql_text)
@@ -696,7 +696,7 @@ fn rows_that_break_a_rule_are_refused_at_load() {
     for n in 0..MAX_SIGHTINGS_PER_ROOM as u64 {
         add(&mut state, linked(&room_uri(1), n, "M")).unwrap();
     }
-    open(&path).save(&state).unwrap();
+    open(&path).save(&mut state).unwrap();
     let mut db = open(&path);
     assert!(db.load(BOB).is_ok(), "at the bound");
     drop(db);

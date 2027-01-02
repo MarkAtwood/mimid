@@ -79,10 +79,13 @@ impl Kind {
         match self {
             Self::Ext => {
                 let path = dir.join(AGENT_FILE);
-                // Loaded first, so the save also drops what is gone.
+                // Loaded first, so the save also drops what is gone:
+                // `state` did not come from this Database, so the save
+                // reconciles every row rather than the keys `state`
+                // has marked, which say nothing about this file.
                 let mut database = Database::open(&path, &user_at(&path)).unwrap();
                 database.load(&state.user).unwrap();
-                database.save(state).unwrap();
+                database.save(&mut state.clone()).unwrap();
                 drop(database);
                 Database::open(&path, &user_at(&path))
                     .unwrap()

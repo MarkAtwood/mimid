@@ -285,10 +285,10 @@ fn bob_at(path: &std::path::Path) -> mimid_agent_core::Tenant {
 #[test]
 fn every_record_reads_back_as_written() {
     let dir = tempfile::tempdir().unwrap();
-    let written = state();
+    let mut written = state();
     let mut db = database(&dir);
     assert_eq!(db.load(BOB).unwrap(), None, "a new database holds no store");
-    db.save(&written).unwrap();
+    db.save(&mut written).unwrap();
     drop(db);
     let read = database(&dir).load(BOB).unwrap().unwrap();
     assert_eq!(read, written);
@@ -317,28 +317,75 @@ fn a_save_writes_only_what_changed() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = state();
     let mut db = database(&dir);
-    let first = db.save(&state).unwrap();
+    let first = db.save(&mut state).unwrap();
     // meta (4), one room, one person, one client, five messages, one
     // ban, one read position, one pending attachment, two tombstones.
     assert_eq!(first, 17);
-    assert_eq!(db.save(&state).unwrap(), 0, "nothing changed");
+    assert_eq!(db.save(&mut state).unwrap(), 0, "nothing changed");
 
     state.message_mut("M2").unwrap().body = "changed".to_owned();
-    assert_eq!(db.save(&state).unwrap(), 1);
+    assert_eq!(db.save(&mut state).unwrap(), 1);
     // A local delete: the message row goes with its pending attachment
     // (bead mimid-hehk.291), two tombstone rows come (its first version
     // and its alias), and the tombstone generation moves.
     state.delete_message("M1").unwrap();
-    assert_eq!(db.save(&state).unwrap(), 5);
+    assert_eq!(db.save(&mut state).unwrap(), 5);
     state.clear_message_tombstones(state.tombstone_generation);
-    assert_eq!(db.save(&state).unwrap(), 3, "three message tombstones go");
+    assert_eq!(
+        db.save(&mut state).unwrap(),
+        3,
+        "three message tombstones go"
+    );
     drop(db);
 
     // Reopened, it reads what was saved, and writes nothing more for it.
     let mut db = database(&dir);
-    let read = db.load(BOB).unwrap().unwrap();
+    let mut read = db.load(BOB).unwrap().unwrap();
     assert_eq!(read, state);
-    assert_eq!(db.save(&read).unwrap(), 0);
+    assert_eq!(db.save(&mut read).unwrap(), 0);
+}
+
+/// A state saved to a database it was not read from writes every row,
+/// marked or not.
+///
+/// Its marks say what changed since the database it came from, which
+/// is no account at all of what another one holds. Without this, the
+/// rows that database holds and the state does not would stay in the
+/// file for ever: nothing marks a record that was never in this state
+/// to begin with, so nothing would ever delete it (bead
+/// mimid-hehk.260.1.3).
+#[test]
+fn a_state_from_another_database_writes_every_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = database(&dir);
+    let mut state = state();
+    db.save(&mut state).unwrap();
+    assert!(state.rooms().contains_key("R1"));
+    drop(db);
+
+    // A second Database over the same file, which has read the rows
+    // and so knows what is there to delete, and a state that never
+    // met it: one room, and none of the records the file holds.
+    let mut again = database(&dir);
+    again.load(BOB).unwrap().unwrap();
+    let mut fresh = State::new(BOB);
+    fresh.insert_room(state.rooms()["R1"].clone());
+    assert!(
+        again.save(&mut fresh).unwrap() > 0,
+        "a full reconcile, not the marks of a state from elsewhere"
+    );
+
+    let read = database(&dir).load(BOB).unwrap().unwrap();
+    assert_eq!(
+        read.rooms().keys().collect::<Vec<_>>(),
+        vec!["R1"],
+        "the room it holds stays"
+    );
+    assert!(
+        read.messages().is_empty(),
+        "and the messages it does not hold are gone, not left behind"
+    );
+    assert!(read.people().is_empty() && read.bans().is_empty());
 }
 
 /// Bead mimid-7n7n.30: the changes queued and the bans an unban queued
@@ -350,7 +397,7 @@ fn queued_changes_and_lifted_bans_read_back_and_go() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = state();
     let mut db = database(&dir);
-    db.save(&state).unwrap();
+    db.save(&mut state).unwrap();
     let before = state.messages()["M1"].clone();
     let pending = state.pending_attachments()[0].clone();
     state.queue_change(QueuedChange {
@@ -369,14 +416,14 @@ fn queued_changes_and_lifted_bans_read_back_and_go() {
         },
     });
     state.lifted_bans = state.bans().values().cloned().collect();
-    assert_eq!(db.save(&state).unwrap(), 2, "two meta rows");
+    assert_eq!(db.save(&mut state).unwrap(), 2, "two meta rows");
     drop(db);
     let mut db = database(&dir);
     let read = db.load(BOB).unwrap().unwrap();
     assert_eq!(read, state);
     state.queued_changes.clear();
     state.lifted_bans.clear();
-    assert_eq!(db.save(&state).unwrap(), 2, "both rows go");
+    assert_eq!(db.save(&mut state).unwrap(), 2, "both rows go");
     drop(db);
     assert_eq!(database(&dir).load(BOB).unwrap().unwrap(), state);
 }
@@ -389,18 +436,18 @@ fn forgotten_blocks_read_back_and_go() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = state();
     let mut db = database(&dir);
-    db.save(&state).unwrap();
+    db.save(&mut state).unwrap();
     state
         .forgotten_blocks
         .insert("mimi://a.example/u/dave".to_owned());
-    assert_eq!(db.save(&state).unwrap(), 1, "one meta row");
+    assert_eq!(db.save(&mut state).unwrap(), 1, "one meta row");
     drop(db);
     let mut db = database(&dir);
     let read = db.load(BOB).unwrap().unwrap();
     assert_eq!(read, state);
     assert!(read.is_blocked("mimi://a.example/u/dave"));
     state.forgotten_blocks.clear();
-    assert_eq!(db.save(&state).unwrap(), 1, "the row goes");
+    assert_eq!(db.save(&mut state).unwrap(), 1, "the row goes");
     drop(db);
     assert_eq!(database(&dir).load(BOB).unwrap().unwrap(), state);
 }
@@ -413,7 +460,7 @@ fn unechoed_ops_read_back_and_go() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = state();
     let mut db = database(&dir);
-    db.save(&state).unwrap();
+    db.save(&mut state).unwrap();
     state.unechoed_ops.insert(
         "contact/mimi://a.example/u/dave".to_owned(),
         "ab".repeat(32),
@@ -421,7 +468,7 @@ fn unechoed_ops_read_back_and_go() {
     state
         .unechoed_ops
         .insert("block/mimi://a.example/u/erin".to_owned(), "cd".repeat(32));
-    assert_eq!(db.save(&state).unwrap(), 1, "one meta row");
+    assert_eq!(db.save(&mut state).unwrap(), 1, "one meta row");
     drop(db);
     let mut db = database(&dir);
     let read = db.load(BOB).unwrap().unwrap();
@@ -430,7 +477,7 @@ fn unechoed_ops_read_back_and_go() {
     assert!(read.op_pending(&Key::Block("mimi://a.example/u/erin".to_owned())));
     assert!(!read.op_pending(&Key::Block("mimi://a.example/u/dave".to_owned())));
     state.unechoed_ops.clear();
-    assert_eq!(db.save(&state).unwrap(), 1, "the row goes");
+    assert_eq!(db.save(&mut state).unwrap(), 1, "the row goes");
     drop(db);
     assert_eq!(database(&dir).load(BOB).unwrap().unwrap(), state);
 }
@@ -447,7 +494,7 @@ fn unechoed_blocks_of_the_earlier_form_read_as_block_keys() {
     state
         .unechoed_ops
         .insert("mimi://a.example/u/dave".to_owned(), "ab".repeat(32));
-    db.save(&state).unwrap();
+    db.save(&mut state).unwrap();
     drop(db);
     let mut db = database(&dir);
     let read = db.load(BOB).unwrap().unwrap();
@@ -459,7 +506,7 @@ fn unechoed_blocks_of_the_earlier_form_read_as_block_keys() {
     // Gone once empty, whichever form the row was in.
     let mut emptied = read.clone();
     emptied.unechoed_ops.clear();
-    assert_eq!(db.save(&emptied).unwrap(), 1, "the row goes");
+    assert_eq!(db.save(&mut emptied).unwrap(), 1, "the row goes");
     drop(db);
     assert!(
         database(&dir)
@@ -481,7 +528,7 @@ fn the_system_chat_reads_back_and_goes() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = state();
     let mut db = database(&dir);
-    db.save(&state).unwrap();
+    db.save(&mut state).unwrap();
     state.system_chat = Some(SystemChat {
         key: "S1".to_owned(),
         contact: "S2".to_owned(),
@@ -496,7 +543,7 @@ fn the_system_chat_reads_back_and_goes() {
     state.insert_message(notice);
     state.next_seq = 7;
     // The meta row, the message, and the next sequence number.
-    assert_eq!(db.save(&state).unwrap(), 3);
+    assert_eq!(db.save(&mut state).unwrap(), 3);
     drop(db);
     let mut db = database(&dir);
     let read = db.load(BOB).unwrap().unwrap();
@@ -510,7 +557,7 @@ fn the_system_chat_reads_back_and_goes() {
     assert!(state.remove_system_chat().is_none());
     // The meta row and the message go; a tombstone comes, and the
     // tombstone generation moves.
-    assert_eq!(db.save(&state).unwrap(), 4);
+    assert_eq!(db.save(&mut state).unwrap(), 4);
     drop(db);
     assert_eq!(database(&dir).load(BOB).unwrap().unwrap(), state);
 }
@@ -524,7 +571,7 @@ fn tombstones_saved_without_generations_read_as_generation_zero() {
     let dir = tempfile::tempdir().unwrap();
     let mut written = state();
     written.delete_message("M1").unwrap();
-    database(&dir).save(&written).unwrap();
+    database(&dir).save(&mut written).unwrap();
     let connection = rusqlite::Connection::open(dir.path().join("chat.sqlite")).unwrap();
     connection
         .execute("DELETE FROM meta WHERE key = 'tombstoneGeneration'", [])
@@ -552,7 +599,7 @@ fn tombstones_saved_without_generations_read_as_generation_zero() {
     drop(connection);
 
     let mut db = database(&dir);
-    let read = db.load(BOB).unwrap().unwrap();
+    let mut read = db.load(BOB).unwrap().unwrap();
     assert_eq!(read.tombstone_generation, 0);
     let message_tombstones = |state: &State| {
         state
@@ -564,7 +611,7 @@ fn tombstones_saved_without_generations_read_as_generation_zero() {
     assert_eq!(message_tombstones(&read), 3);
     assert!(read.is_deleted("R1", &[5; 10]));
     // Three tombstones and the meta row, in the new form.
-    assert_eq!(db.save(&read).unwrap(), 7);
+    assert_eq!(db.save(&mut read).unwrap(), 7);
     let mut cleared = read;
     cleared.clear_message_tombstones(0);
     assert_eq!(message_tombstones(&cleared), 0);
@@ -573,7 +620,7 @@ fn tombstones_saved_without_generations_read_as_generation_zero() {
 #[test]
 fn another_users_store_and_another_schema_are_refused() {
     let dir = tempfile::tempdir().unwrap();
-    database(&dir).save(&state()).unwrap();
+    database(&dir).save(&mut state()).unwrap();
     match database(&dir).load(ALICE) {
         Err(FileError::Malformed(why)) => assert!(why.contains("is not this one"), "{why}"),
         other => panic!("not refused: {other:?}"),
@@ -730,26 +777,26 @@ fn a_removed_rooms_queued_records_are_not_saved_again() {
         },
     });
     let mut db = database(&dir);
-    db.save(&state).unwrap();
+    db.save(&mut state).unwrap();
 
     state.remove_room("R1").unwrap();
     assert!(state.lifted_bans.is_empty());
     assert!(state.queued_changes.is_empty());
-    db.save(&state).unwrap();
+    db.save(&mut state).unwrap();
     drop(db);
 
     let mut db = database(&dir);
-    let read = db.load(BOB).unwrap().unwrap();
+    let mut read = db.load(BOB).unwrap().unwrap();
     assert_eq!(read, state);
     assert!(read.lifted_bans.is_empty());
     assert!(read.queued_changes.is_empty());
-    assert_eq!(db.save(&read).unwrap(), 0, "the meta rows stay gone");
+    assert_eq!(db.save(&mut read).unwrap(), 0, "the meta rows stay gone");
 }
 
 #[test]
 fn a_damaged_row_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    database(&dir).save(&state()).unwrap();
+    database(&dir).save(&mut state()).unwrap();
     let connection = rusqlite::Connection::open(dir.path().join("chat.sqlite")).unwrap();
     connection
         .execute(

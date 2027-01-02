@@ -21,6 +21,9 @@ use crate::sync::MAX_EDIT_HISTORY;
 /// Every record of one user's store.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct State {
+    /// What the next save must write, and which database it is owed
+    /// to. Not a record of the user's: see [`SaveTracking`].
+    saving: SaveTracking,
     /// The user's URI.
     pub user: String,
     /// Store-wide front-end extensions (the JMAP accountId under
@@ -173,6 +176,124 @@ struct Indexes {
     message_at: BTreeMap<(Key, u64, u64), Key>,
 }
 
+/// The keys whose rows the next save must reconcile: written,
+/// changed, or taken out since the last save (bead mimid-hehk.260.1.3).
+///
+/// One field per table rather than a map keyed by table name, so that
+/// naming the wrong table is a compile error.
+///
+/// Only the six tables keyed by a record's own key are here. The other
+/// three a save writes are rebuilt whole every time, because a per-key
+/// mark is wrong or impossible for them:
+///
+/// * `meta` is a fixed handful of rows built from scalar fields of
+///   [`State`], most of them public and written directly.
+/// * `pending_attachments` is keyed by position, so inserting one
+///   renumbers every row after it.
+/// * a `tombstones` key is the record's own JSON, so a changed
+///   tombstone is a different row and there is nothing to mark.
+///
+/// All three hold what one user has outstanding rather than what they
+/// have ever said, so rebuilding them costs no more as the history
+/// grows, which is what bead mimid-hehk.260 is about.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Dirty {
+    pub rooms: BTreeSet<Key>,
+    pub people: BTreeSet<Key>,
+    pub clients: BTreeSet<Key>,
+    pub messages: BTreeSet<Key>,
+    pub bans: BTreeSet<Key>,
+    pub read_positions: BTreeSet<Key>,
+}
+
+impl Dirty {
+    /// Each table's marked keys, under the table's name in the
+    /// database.
+    pub(crate) fn tables(&self) -> [(&'static str, &BTreeSet<Key>); 6] {
+        [
+            ("rooms", &self.rooms),
+            ("people", &self.people),
+            ("clients", &self.clients),
+            ("messages", &self.messages),
+            ("bans", &self.bans),
+            ("read_positions", &self.read_positions),
+        ]
+    }
+
+    /// Whether nothing is marked.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tables().iter().all(|(_, keys)| keys.is_empty())
+    }
+
+    /// Takes in everything marked in `other`, for a save that did not
+    /// commit to give back what it took ([`State::take_dirty`]).
+    fn absorb(&mut self, other: Self) {
+        let Self {
+            rooms,
+            people,
+            clients,
+            messages,
+            bans,
+            read_positions,
+        } = other;
+        self.rooms.extend(rooms);
+        self.people.extend(people);
+        self.clients.extend(clients);
+        self.messages.extend(messages);
+        self.bans.extend(bans);
+        self.read_positions.extend(read_positions);
+    }
+}
+
+/// What a [`State`] records about saving it, rather than about what
+/// the user's store holds.
+///
+/// Equal to every other one. Two states hold the same records whether
+/// or not the same rows are still owed to a database, and
+/// [`State`]'s `PartialEq` is read as "the same records": the IRC
+/// front end compares a state with itself after a reload to show that
+/// the reload wrote nothing. A row marked and found unchanged is not
+/// written either, which is where that claim is really kept
+/// (`Database::save_with` compares the row's digest before it writes).
+#[derive(Debug, Clone, Default)]
+struct SaveTracking {
+    /// The keys the next save must reconcile.
+    dirty: Dirty,
+    /// The database this state was last read from or saved to, as
+    /// `Database::id`. `None` for a state that has never met one.
+    ///
+    /// [`Dirty`] says what changed since then, which is only a
+    /// complete account of what a database's rows need if the state
+    /// came from that database. Saving to any other one rebuilds
+    /// every row instead, so a state that was never loaded from it
+    /// cannot leave rows behind that it knows nothing about.
+    loaded_from: Option<u64>,
+}
+
+impl PartialEq for SaveTracking {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SaveTracking {}
+
+/// Keeps the entries of `map` that `keep` answers true for, marking
+/// every key it takes out in `dirty`, so that a save deletes its row.
+fn retain_marked<V>(
+    map: &mut BTreeMap<Key, V>,
+    dirty: &mut BTreeSet<Key>,
+    mut keep: impl FnMut(&Key, &mut V) -> bool,
+) {
+    map.retain(|key, value| {
+        let kept = keep(key, value);
+        if !kept {
+            dirty.insert(key.clone());
+        }
+        kept
+    });
+}
+
 /// Every record table, as [`crate::db`] read them from the database
 /// ([`State::load_records`]).
 pub(crate) struct Records {
@@ -234,6 +355,32 @@ impl State {
         self.read_positions = read_positions;
         self.pending_attachments = pending_attachments;
         self.tombstones = tombstones;
+        self.saving.dirty = Dirty::default();
+    }
+
+    /// Takes the keys the next save must reconcile, leaving none
+    /// marked, and says whether they are a complete account of what
+    /// the database `id` needs (see [`SaveTracking::loaded_from`]).
+    ///
+    /// Taken rather than read, so that a write between this call and
+    /// the save's commit is marked afresh and is not lost when the
+    /// save clears what it wrote. A save that does not commit gives
+    /// them back with [`State::return_dirty`].
+    pub(crate) fn take_dirty(&mut self, id: Option<u64>) -> (Dirty, bool) {
+        let complete = id.is_some_and(|id| self.saving.loaded_from == Some(id));
+        (std::mem::take(&mut self.saving.dirty), complete)
+    }
+
+    /// Puts back what [`State::take_dirty`] took, for a save that did
+    /// not commit, keeping anything marked since.
+    pub(crate) fn return_dirty(&mut self, dirty: Dirty) {
+        self.saving.dirty.absorb(dirty);
+    }
+
+    /// Records that this state is now what the database `id` holds, so
+    /// that later saves to it write only what [`Dirty`] marks.
+    pub(crate) fn saved_to(&mut self, id: u64) {
+        self.saving.loaded_from = Some(id);
     }
 
     /// Every room, by key.
@@ -246,7 +393,9 @@ impl State {
     ///
     /// Marks the room as changed, whether or not the caller changes it.
     pub fn room_mut(&mut self, key: &str) -> Option<&mut Room> {
-        self.rooms.get_mut(key)
+        let room = self.rooms.get_mut(key)?;
+        self.saving.dirty.rooms.insert(room.key.clone());
+        Some(room)
     }
 
     /// Runs `f` over every room, to change each.
@@ -254,6 +403,7 @@ impl State {
     /// Marks every room as changed. For one, prefer
     /// [`State::room_mut`], which marks only that one.
     pub fn each_room_mut(&mut self, f: impl FnMut(&mut Room)) {
+        self.saving.dirty.rooms.extend(self.rooms.keys().cloned());
         self.rooms.values_mut().for_each(f);
     }
 
@@ -268,7 +418,9 @@ impl State {
     /// Marks the person as changed, whether or not the caller changes
     /// them.
     pub fn person_mut(&mut self, key: &str) -> Option<&mut Person> {
-        self.people.get_mut(key)
+        let person = self.people.get_mut(key)?;
+        self.saving.dirty.people.insert(person.key.clone());
+        Some(person)
     }
 
     /// Runs `f` over every person, to change each.
@@ -276,6 +428,7 @@ impl State {
     /// Marks every person as changed. For one, prefer
     /// [`State::person_mut`], which marks only that one.
     pub fn each_person_mut(&mut self, f: impl FnMut(&mut Person)) {
+        self.saving.dirty.people.extend(self.people.keys().cloned());
         self.people.values_mut().for_each(f);
     }
 
@@ -290,7 +443,9 @@ impl State {
     /// Marks the client as changed, whether or not the caller changes
     /// it.
     pub fn client_mut(&mut self, key: &str) -> Option<&mut Client> {
-        self.clients.get_mut(key)
+        let client = self.clients.get_mut(key)?;
+        self.saving.dirty.clients.insert(client.key.clone());
+        Some(client)
     }
 
     /// Runs `f` over every client, to change each.
@@ -298,6 +453,10 @@ impl State {
     /// Marks every client as changed. For one, prefer
     /// [`State::client_mut`], which marks only that one.
     pub fn each_client_mut(&mut self, mut f: impl FnMut(&Key, &mut Client)) {
+        self.saving
+            .dirty
+            .clients
+            .extend(self.clients.keys().cloned());
         for (key, client) in &mut self.clients {
             f(key, client);
         }
@@ -305,11 +464,13 @@ impl State {
 
     /// Keeps `client` under its own key.
     pub fn insert_client(&mut self, client: Client) {
+        self.saving.dirty.clients.insert(client.key.clone());
         self.clients.insert(client.key.clone(), client);
     }
 
     /// Takes client `key` out, and returns it.
     pub fn remove_client(&mut self, key: &str) -> Option<Client> {
+        self.saving.dirty.clients.insert(key.to_owned());
         self.clients.remove(key)
     }
 
@@ -326,7 +487,9 @@ impl State {
     /// [`State::set_accepted_at`], which keeps the indexes; this method
     /// does not.
     pub fn message_mut(&mut self, key: &str) -> Option<&mut Message> {
-        self.messages.get_mut(key)
+        let message = self.messages.get_mut(key)?;
+        self.saving.dirty.messages.insert(message.key.clone());
+        Some(message)
     }
 
     /// Every ban, by key.
@@ -339,16 +502,20 @@ impl State {
     ///
     /// Marks the ban as changed, whether or not the caller changes it.
     pub fn ban_mut(&mut self, key: &str) -> Option<&mut Ban> {
-        self.bans.get_mut(key)
+        let ban = self.bans.get_mut(key)?;
+        self.saving.dirty.bans.insert(ban.key.clone());
+        Some(ban)
     }
 
     /// Keeps `ban` under its own key.
     pub fn insert_ban(&mut self, ban: Ban) {
+        self.saving.dirty.bans.insert(ban.key.clone());
         self.bans.insert(ban.key.clone(), ban);
     }
 
     /// Takes ban `key` out, and returns it.
     pub fn remove_ban(&mut self, key: &str) -> Option<Ban> {
+        self.saving.dirty.bans.insert(key.to_owned());
         self.bans.remove(key)
     }
 
@@ -362,7 +529,12 @@ impl State {
     ///
     /// Marks it as changed, whether or not the caller changes it.
     pub fn read_position_mut(&mut self, key: &str) -> Option<&mut ReadPosition> {
-        self.read_positions.get_mut(key)
+        let position = self.read_positions.get_mut(key)?;
+        self.saving
+            .dirty
+            .read_positions
+            .insert(position.key.clone());
+        Some(position)
     }
 
     /// Read position `key`, made for `room` with nothing read if there
@@ -370,6 +542,7 @@ impl State {
     ///
     /// Marks it as changed, whether or not the caller changes it.
     pub fn read_position_or_new(&mut self, key: Key, room: Key) -> &mut ReadPosition {
+        self.saving.dirty.read_positions.insert(key.clone());
         self.read_positions
             .entry(key.clone())
             .or_insert_with(|| ReadPosition {
@@ -383,19 +556,35 @@ impl State {
 
     /// Keeps `position` under its own key.
     pub fn insert_read_position(&mut self, position: ReadPosition) {
+        self.saving
+            .dirty
+            .read_positions
+            .insert(position.key.clone());
         self.read_positions.insert(position.key.clone(), position);
     }
 
     /// Takes read position `key` out, and returns it.
     pub fn remove_read_position(&mut self, key: &str) -> Option<ReadPosition> {
+        self.saving.dirty.read_positions.insert(key.to_owned());
         self.read_positions.remove(key)
     }
 
     /// Keeps the read positions `f` answers true for.
     ///
     /// Marks every read position as changed.
-    pub fn retain_read_positions(&mut self, f: impl FnMut(&Key, &mut ReadPosition) -> bool) {
-        self.read_positions.retain(f);
+    pub fn retain_read_positions(&mut self, mut f: impl FnMut(&Key, &mut ReadPosition) -> bool) {
+        let Self {
+            read_positions,
+            saving,
+            ..
+        } = self;
+        // Marks every one, not only those it takes out: `f` is handed
+        // each position to change as it decides.
+        saving
+            .dirty
+            .read_positions
+            .extend(read_positions.keys().cloned());
+        read_positions.retain(|key, position| f(key, position));
     }
 
     /// The attachments waiting for another fetch, in order.
@@ -464,6 +653,7 @@ impl State {
     /// No tombstone and no reindex: see [`State::remove_room`] for the
     /// agent's own removal.
     pub fn take_room(&mut self, key: &str) -> Option<Room> {
+        self.saving.dirty.rooms.insert(key.to_owned());
         self.rooms.remove(key)
     }
 
@@ -472,6 +662,7 @@ impl State {
     /// Leaves their clients and does not reindex: see
     /// [`State::remove_person`] for the agent's own removal.
     pub fn take_person(&mut self, key: &str) -> Option<Person> {
+        self.saving.dirty.people.insert(key.to_owned());
         self.people.remove(key)
     }
 
@@ -480,6 +671,7 @@ impl State {
     /// No tombstone and no reindex: see [`State::delete_message`] for
     /// the agent's own removal.
     pub fn take_message(&mut self, key: &str) -> Option<Message> {
+        self.saving.dirty.messages.insert(key.to_owned());
         self.messages.remove(key)
     }
 
@@ -567,6 +759,7 @@ impl State {
 
     /// Stores `room` under its key, indexed by its URI.
     pub fn insert_room(&mut self, room: Room) {
+        self.saving.dirty.rooms.insert(room.key.clone());
         self.indexes
             .room_of_uri
             .insert(room.uri.clone(), room.key.clone());
@@ -575,6 +768,7 @@ impl State {
 
     /// Stores `person` under its key, indexed by its user URI.
     pub fn insert_person(&mut self, person: Person) {
+        self.saving.dirty.people.insert(person.key.clone());
         self.indexes
             .person_of_user
             .insert(person.user.clone(), person.key.clone());
@@ -584,6 +778,7 @@ impl State {
     /// Stores `message` under its key, indexed in its room by the
     /// reference octets of its `senderMsgId` and of its aliases.
     pub fn insert_message(&mut self, message: Message) {
+        self.saving.dirty.messages.insert(message.key.clone());
         let references = reference_of(&message.sender_msg_id)
             .into_iter()
             .chain(message.aliases.iter().map(alias_ref));
@@ -612,6 +807,7 @@ impl State {
         let Some(message) = self.messages.get_mut(key) else {
             return false;
         };
+        self.saving.dirty.messages.insert(key.to_owned());
         if message.reactions.iter().any(|r| r.key == reaction.key) {
             return false;
         }
@@ -630,6 +826,7 @@ impl State {
         let Some(message) = self.messages.get_mut(key) else {
             return Vec::new();
         };
+        self.saving.dirty.messages.insert(key.to_owned());
         let taken: Vec<Reaction> = message
             .reactions
             .extract_if(.., |r| reaction_ref(r) == *reference)
@@ -696,6 +893,7 @@ impl State {
         let Some(message) = self.messages.get_mut(key) else {
             return false;
         };
+        self.saving.dirty.messages.insert(key.to_owned());
         if message.accepted_at == accepted_at {
             return true;
         }
@@ -714,6 +912,7 @@ impl State {
         let Some(message) = self.messages.get_mut(key) else {
             return false;
         };
+        self.saving.dirty.messages.insert(key.to_owned());
         message.aliases.push(crate::record::Octets(alias.0));
         self.indexes.message_of_ref.insert(
             (message.room.clone(), crate::convert::message_ref(alias)),
@@ -728,6 +927,7 @@ impl State {
         let Some(message) = self.messages.get_mut(key) else {
             return false;
         };
+        self.saving.dirty.messages.insert(key.to_owned());
         let Some(at) = message.aliases.iter().rposition(|a| a.0 == alias.0) else {
             return false;
         };
@@ -751,6 +951,7 @@ impl State {
     /// is none.
     pub fn delete_message(&mut self, key: &str) -> Option<Message> {
         let message = self.messages.remove(key)?;
+        self.saving.dirty.messages.insert(key.to_owned());
         self.pending_attachments.retain(|p| p.message != key);
         self.queued_changes.retain(|q| q.message != key);
         self.tombstone_generation = self.tombstone_generation.saturating_add(1);
@@ -796,6 +997,7 @@ impl State {
         let Some(message) = self.messages.get_mut(key) else {
             return false;
         };
+        self.saving.dirty.messages.insert(key.to_owned());
         let old = Revision {
             body: std::mem::replace(&mut message.body, body),
             body_type: message.body_type,
@@ -817,6 +1019,7 @@ impl State {
         let Some(message) = self.messages.get_mut(key) else {
             return false;
         };
+        self.saving.dirty.messages.insert(key.to_owned());
         message.deleted = Some(Deletion { at, for_all: true });
         message.body = String::new();
         message.withheld = None;
@@ -838,8 +1041,14 @@ impl State {
     /// again (docs/design/identity-trust.md §5.1).
     pub fn remove_person(&mut self, key: &str) -> Option<Person> {
         let person = self.people.remove(key)?;
+        self.saving.dirty.people.insert(key.to_owned());
         let user = mimid_agent_core::uri::normalized_uri(&person.user).into_owned();
-        self.clients.retain(|_, client| client.user != user);
+        let Self {
+            clients, saving, ..
+        } = self;
+        retain_marked(clients, &mut saving.dirty.clients, |_, client| {
+            client.user != user
+        });
         self.reindex();
         Some(person)
     }
@@ -928,8 +1137,10 @@ impl State {
     /// describes, leaving `tombstone` in its place.
     fn remove_room_leaving(&mut self, key: &str, tombstone: Tombstone) -> Option<RemovedRoom> {
         let room = self.rooms.remove(key)?;
+        self.saving.dirty.rooms.insert(key.to_owned());
         let messages: BTreeMap<Key, Message> =
             self.messages.extract_if(.., |_, m| m.room == key).collect();
+        self.saving.dirty.messages.extend(messages.keys().cloned());
         // A queued change can only be undone on its message's record;
         // the retraction's kept content goes with the room (bead
         // mimid-hehk.26).
@@ -940,11 +1151,19 @@ impl State {
             .extract_if(.., |_, b| b.room == key)
             .map(|(k, _)| k)
             .collect();
+        self.saving.dirty.bans.extend(bans.iter().cloned());
         // A lift's kept ban comes back only when the room's bans are
         // mirrored (sync/bans.rs); a removed room's never are, so it goes
         // with the room (bead mimid-hehk.297).
         self.lifted_bans.retain(|b| b.room != key);
-        self.read_positions.retain(|_, r| r.room != key);
+        let Self {
+            read_positions,
+            saving,
+            ..
+        } = self;
+        retain_marked(read_positions, &mut saving.dirty.read_positions, |_, r| {
+            r.room != key
+        });
         self.pending_attachments
             .retain(|p| p.room != room.uri && !messages.contains_key(&p.message));
         self.tombstones
@@ -1181,7 +1400,14 @@ impl State {
         for key in &keys {
             self.delete_message(key);
         }
-        self.read_positions.retain(|_, p| p.room != chat.key);
+        let Self {
+            read_positions,
+            saving,
+            ..
+        } = self;
+        retain_marked(read_positions, &mut saving.dirty.read_positions, |_, p| {
+            p.room != chat.key
+        });
         Some((chat, keys))
     }
 

@@ -790,14 +790,31 @@ impl Store {
     /// the rows to be built instead of proceeding against a copy.
     /// [`Store::own_blobs`] already took the two locks in this order.
     async fn write(&self, delivered: Option<(&mut Agent, Receipt)>) -> Result<(), FileError> {
+        // Read without the state's lock, and before it: a writer
+        // takes the state's lock and then the file's, so the two in
+        // that order here would be the one inversion that can wait on
+        // itself. `None` where there is no file, which makes the save
+        // below rebuild every row; it writes nothing either way.
+        let file_id = {
+            let file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+            file.as_ref().map(crate::db::Database::id)
+        };
         let (prepared, own_blobs) = {
             // One lock for both: the front ends' part reads the state
             // too (Frontend::named_blobs), and the two must see the
             // same records, or a blob could be let go while the rows
             // being written still name it.
-            let state = self.state();
+            let mut state = self.state();
             let own_blobs = self.own_blobs_in(&state);
-            (Prepared::of(&state)?, own_blobs)
+            (Prepared::of(&mut state, file_id)?, own_blobs)
+        };
+        // `Prepared::of` took the state's marked keys. Every way out
+        // of this function that does not commit puts them back, or
+        // the rows they stand for are never written and the records
+        // are gone at the next restart.
+        let mut marks = ReturnMarks {
+            state: &self.state,
+            taken: Some(prepared.taken()),
         };
         let unchanged = {
             let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
@@ -816,16 +833,17 @@ impl Store {
         }
         // The turn before the file's lock, which a writer takes under it.
         let _turn = self.gate.turn().await;
-        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(file) = file.as_mut() else {
+        let mut open_file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(file) = open_file.as_mut() else {
             return Ok(());
         };
+        let id = file.id();
         let user = self.tenant.user_id();
         // The self-state registers a delivery changed commit with its
         // records and its acknowledgement, or none of them do and the
         // delivery comes again, to merge again (self_state::receive).
         let mut self_state = self.self_state();
-        match delivered {
+        let saved = match delivered {
             Some((agent, receipt)) => file.save_with(prepared, |tx, path| {
                 crate::db::write_self_state(tx, path, user, &self_state)?;
                 agent
@@ -835,8 +853,19 @@ impl Store {
             None => file.save_with(prepared, |tx, path| {
                 crate::db::write_self_state(tx, path, user, &self_state).map(|_| ())
             }),
-        }
-        .map(|_| self_state.written())
+        };
+        // The file before the state, and before `marks` is dropped: a
+        // writer takes the state's lock and then the file's, so
+        // holding the file while waiting for the state is the one
+        // order that can wait on itself.
+        drop(open_file);
+        saved.map(|_written| {
+            // Committed: the marks are spent, and the state now holds
+            // what this database holds.
+            marks.kept();
+            self.state().saved_to(id);
+            self_state.written()
+        })
     }
 
     /// Moves the blobs this sync fetched ([`Store::fetched`]) to those the
@@ -1656,6 +1685,36 @@ pub(crate) fn blobs_of(attachments: &[crate::record::Attachment]) -> BTreeSet<St
 }
 
 /// The blob ids `state` and the front ends in `frontends` name.
+/// Gives a save's marked keys back to the state unless the save
+/// commits ([`State::take_dirty`]).
+///
+/// A guard rather than a line on each path out of [`Store::write`],
+/// because there are five of them, two are a `?`, and the cost of
+/// missing one is a record that is never written and is gone at the
+/// next restart with no error anywhere.
+struct ReturnMarks<'a> {
+    state: &'a Mutex<State>,
+    taken: Option<crate::state::Dirty>,
+}
+
+impl ReturnMarks<'_> {
+    /// The save committed: the marks are not owed back.
+    fn kept(&mut self) {
+        self.taken = None;
+    }
+}
+
+impl Drop for ReturnMarks<'_> {
+    fn drop(&mut self) {
+        if let Some(dirty) = self.taken.take() {
+            self.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .return_dirty(dirty);
+        }
+    }
+}
+
 fn named_blobs_of(state: &State, frontends: &Mutex<Vec<Arc<dyn Frontend>>>) -> BTreeSet<String> {
     let frontends = lock(frontends).clone();
     let mut ids = referenced_blobs_of(state);
@@ -1681,4 +1740,54 @@ fn referenced_blobs_of(state: &State) -> BTreeSet<String> {
         .flatten()
         .map(|a| a.blob_id.clone())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`ReturnMarks`] gives a save's keys back when it is dropped
+    /// without [`ReturnMarks::kept`], and keeps them when the save
+    /// committed.
+    ///
+    /// Tested here rather than through a failing save because the
+    /// failure it guards is a SQLite error inside the write, and
+    /// arranging one through the whole store is more machinery than
+    /// the twelve lines it would cover. What a failed save costs when
+    /// the marks are dropped is pinned at the other end, on the
+    /// database itself:
+    /// `db::tests::a_failed_save_leaves_its_marks_for_the_next_one`.
+    #[test]
+    fn a_save_that_does_not_commit_gives_its_marks_back() {
+        let state = Mutex::new(State::new("mimi://a.example/u/bob"));
+        {
+            let mut marked = State::new("mimi://a.example/u/bob");
+            marked.read_position_or_new("C1".to_owned(), "R1".to_owned());
+            let (taken, _) = marked.take_dirty(None);
+            assert!(!taken.is_empty(), "the fixture marks a key");
+            let _marks = ReturnMarks {
+                state: &state,
+                taken: Some(taken),
+            };
+        }
+        assert!(
+            !lock(&state).take_dirty(None).0.is_empty(),
+            "dropped without kept(): the keys are back on the state"
+        );
+
+        {
+            let mut marked = State::new("mimi://a.example/u/bob");
+            marked.read_position_or_new("C2".to_owned(), "R1".to_owned());
+            let (taken, _) = marked.take_dirty(None);
+            let mut marks = ReturnMarks {
+                state: &state,
+                taken: Some(taken),
+            };
+            marks.kept();
+        }
+        assert!(
+            lock(&state).take_dirty(None).0.is_empty(),
+            "the save committed: its keys are spent, not owed back"
+        );
+    }
 }

@@ -116,7 +116,7 @@ use crate::record::{
 };
 use crate::self_state::codec::{SelfState, Snapshot, Version, VersionedEntry};
 use crate::self_state::merge::{Key as SelfStateKey, SelfStateTable};
-use crate::state::State;
+use crate::state::{Dirty, State};
 
 /// Why the store could not be read or written.
 #[derive(Debug, thiserror::Error)]
@@ -342,6 +342,14 @@ const TABLES: [(&str, &[&str]); 9] = [
     ("tombstones", &[]),
 ];
 
+/// Hands each [`Database`] its own [`Database::id`].
+static NEXT_DATABASE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The tables a save rebuilds whole, the rest of [`TABLES`] being the
+/// six [`Dirty`] marks keys in. None of them grows with the history:
+/// see [`Dirty`] for why each cannot take a per-key mark.
+const WHOLE_TABLES: [&str; 3] = ["meta", "pending_attachments", "tombstones"];
+
 /// The `meta` rows.
 const USER: &str = "user";
 const EXT: &str = "ext";
@@ -472,8 +480,23 @@ fn text(value: &str) -> rusqlite::types::Value {
     rusqlite::types::Value::Text(value.to_owned())
 }
 
-/// `state` as rows.
-fn rows_of(state: &State) -> Result<Rows, FileError> {
+/// The records of `map` whose rows a save writes: those `marked`, or
+/// every one where the save rebuilds the table whole.
+fn to_write<'a, V>(
+    map: &'a BTreeMap<Key, V>,
+    marked: Option<&'a BTreeSet<Key>>,
+) -> Box<dyn Iterator<Item = &'a V> + 'a> {
+    match marked {
+        None => Box::new(map.values()),
+        // A marked key with no record was taken out: the save deletes
+        // its row, which needs no row built here.
+        Some(keys) => Box::new(keys.iter().filter_map(|key| map.get(key))),
+    }
+}
+
+/// `state` as rows: every one, or, with `dirty`, the rows of the keys
+/// it marks together with the whole of [`WHOLE_TABLES`].
+fn rows_of(state: &State, dirty: Option<&Dirty>) -> Result<Rows, FileError> {
     let mut rows = Rows::new();
     let mut put = |table: &'static str, key: String, columns, record| {
         rows.entry(table)
@@ -564,16 +587,16 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
             json(&state.unechoed_ops)?,
         );
     }
-    for r in state.rooms().values() {
+    for r in to_write(state.rooms(), dirty.map(|d| &d.rooms)) {
         put("rooms", r.key.clone(), vec![text(&r.uri)], json(r)?);
     }
-    for p in state.people().values() {
+    for p in to_write(state.people(), dirty.map(|d| &d.people)) {
         put("people", p.key.clone(), vec![text(&p.user)], json(p)?);
     }
-    for c in state.clients().values() {
+    for c in to_write(state.clients(), dirty.map(|d| &d.clients)) {
         put("clients", c.key.clone(), vec![text(&c.user)], json(c)?);
     }
-    for m in state.messages().values() {
+    for m in to_write(state.messages(), dirty.map(|d| &d.messages)) {
         let seq = i64::try_from(m.seq).map_err(|_| malformed("a sequence number past i64"))?;
         put(
             "messages",
@@ -582,10 +605,10 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
             json(m)?,
         );
     }
-    for b in state.bans().values() {
+    for b in to_write(state.bans(), dirty.map(|d| &d.bans)) {
         put("bans", b.key.clone(), vec![text(&b.room)], json(b)?);
     }
-    for r in state.read_positions().values() {
+    for r in to_write(state.read_positions(), dirty.map(|d| &d.read_positions)) {
         put(
             "read_positions",
             r.key.clone(),
@@ -612,19 +635,57 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
 pub(crate) struct Prepared {
     rows: Rows,
     catalogue: Catalogue,
+    /// The keys this save reconciles, or `None` to reconcile every
+    /// row.
+    dirty: Option<Dirty>,
+    /// The marks taken from the state, to give back if the save does
+    /// not commit ([`Prepared::taken`]).
+    ///
+    /// Taken in both modes. A full rebuild writes every row the marks
+    /// stand for and more, so committing one spends them just as a
+    /// marked save does; giving them back instead would leave the
+    /// next save re-examining rows it has already written.
+    taken: Dirty,
 }
 
 impl Prepared {
-    /// `state`'s rows and catalogue.
+    /// `state`'s rows and catalogue, and the keys it has marked since
+    /// the database `id` last read or wrote it.
+    ///
+    /// Takes the marks, so a write between here and the commit is
+    /// marked afresh rather than cleared with what this save wrote.
+    /// A save that does not commit gives them back
+    /// ([`Prepared::taken`], [`State::return_dirty`]).
+    ///
+    /// A state that did not come from database `id` has no complete
+    /// account of what that database's rows need, so every row is
+    /// rebuilt and the marks are left where they are.
     ///
     /// # Errors
     ///
-    /// [`FileError::Malformed`] if a record cannot be encoded.
-    pub(crate) fn of(state: &State) -> Result<Self, FileError> {
+    /// [`FileError::Malformed`] if a record cannot be encoded. The
+    /// marks are then left where they are.
+    pub(crate) fn of(state: &mut State, id: Option<u64>) -> Result<Self, FileError> {
+        let (taken, complete) = state.take_dirty(id);
+        let rows = match rows_of(state, complete.then_some(&taken)) {
+            Ok(rows) => rows,
+            Err(error) => {
+                state.return_dirty(taken);
+                return Err(error);
+            }
+        };
         Ok(Self {
-            rows: rows_of(state)?,
+            rows,
             catalogue: state.catalogue.clone(),
+            dirty: complete.then(|| taken.clone()),
+            taken,
         })
+    }
+
+    /// The marks this took from the state, for the caller to give
+    /// back if the save does not commit.
+    pub(crate) fn taken(&self) -> Dirty {
+        self.taken.clone()
     }
 }
 
@@ -641,6 +702,12 @@ pub struct Database {
     /// [`Tenant`] the database was opened for, so that no `Database` is
     /// had without one (docs/design/multi-user-agent.md §3).
     user: UserId,
+    /// Which database this is, for a [`State`] to say that its marked
+    /// keys are a complete account of what these rows need
+    /// (`State::take_dirty`). Taken from a counter, so no two
+    /// `Database` values of one process share one, and a state loaded
+    /// from a file and saved to another copy of it rebuilds every row.
+    id: u64,
     /// The rows as last read or written.
     saved: Saved,
     /// The catalogue as last read or written.
@@ -805,6 +872,7 @@ impl Database {
             connection,
             gate,
             user,
+            id: NEXT_DATABASE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             saved: Saved::new(),
             saved_catalogue: Catalogue::default(),
             blob_refs: BTreeSet::new(),
@@ -960,6 +1028,9 @@ impl Database {
         // What is saved is what this state writes, so a record written
         // in another form is written again at the next save.
         self.saved = digests(&rows);
+        // These rows are this database's, so what the state marks
+        // from here is all the next save needs to write.
+        state.saved_to(self.id);
         self.saved_catalogue = state.catalogue.clone();
         self.saved_blob_refs = self.read_blob_refs()?;
         self.blob_refs = self.saved_blob_refs.clone();
@@ -974,15 +1045,40 @@ impl Database {
     /// [`FileError::Database`] if SQLite fails, and
     /// [`FileError::Malformed`] if a record cannot be encoded. Nothing is
     /// then written.
-    pub fn save(&mut self, state: &State) -> Result<usize, FileError> {
-        self.save_with(Prepared::of(state)?, |_, _| Ok(()))
+    pub fn save(&mut self, state: &mut State) -> Result<usize, FileError> {
+        let prepared = Prepared::of(state, Some(self.id))?;
+        let taken = prepared.taken();
+        match self.save_with(prepared, |_, _| Ok(())) {
+            Ok(written) => {
+                state.saved_to(self.id);
+                Ok(written)
+            }
+            Err(error) => {
+                state.return_dirty(taken);
+                Err(error)
+            }
+        }
     }
 
     /// Whether `prepared` and the blobs set last
     /// ([`Database::set_blob_refs`]) are what was last read or written,
     /// so that a save of them would write no row. Reads no file.
     pub(crate) fn is_saved(&self, prepared: &Prepared) -> bool {
-        self.saved == digests(&prepared.rows)
+        let rows_saved = match &prepared.dirty {
+            None => self.saved == digests(&prepared.rows),
+            // Nothing marked means no keyed row can differ, so only
+            // the tables a save rebuilds whole are left to compare,
+            // and `prepared.rows` holds just those.
+            Some(dirty) => {
+                let empty = BTreeMap::new();
+                let now = digests(&prepared.rows);
+                dirty.is_empty()
+                    && WHOLE_TABLES.iter().all(|table| {
+                        self.saved.get(table).unwrap_or(&empty) == now.get(table).unwrap_or(&empty)
+                    })
+            }
+        };
+        rows_saved
             && self.saved_catalogue == prepared.catalogue
             && self.saved_blob_refs == self.blob_refs
     }
@@ -996,6 +1092,13 @@ impl Database {
     /// (docs/design/multi-user-agent.md §3), and the database's path, so
     /// what it writes reports [`FileError::Database`] with it.
     ///
+    /// The caller owns what [`Prepared::of`] took from the state: on
+    /// any error here, it must give [`Prepared::taken`] back with
+    /// [`State::return_dirty`], or the rows those keys stand for are
+    /// never written and the records are gone at the next restart.
+    /// [`Database::save`] does it inline; `Store::write` does it with
+    /// a guard, having five ways out.
+    ///
     /// # Errors
     ///
     /// Those of [`Database::save`], and the error of `also`. Nothing is
@@ -1005,7 +1108,12 @@ impl Database {
         prepared: Prepared,
         also: impl FnOnce(&Transaction<'_>, &Path) -> Result<(), FileError>,
     ) -> Result<usize, FileError> {
-        let Prepared { rows, catalogue } = prepared;
+        let Prepared {
+            rows,
+            catalogue,
+            dirty,
+            taken: _,
+        } = prepared;
         let now_digests = digests(&rows);
         let empty = BTreeMap::new();
         let empty_digests = BTreeMap::new();
@@ -1044,15 +1152,37 @@ impl Database {
                     .map_err(database)?;
                 written += 1;
             }
-            for key in before.keys() {
-                if !now.contains_key(key) {
-                    tx.execute(
-                        &format!("DELETE FROM {table} WHERE user_id = ?1 AND key = ?2"),
-                        params![self.user, key],
-                    )
-                    .map_err(database)?;
-                    written += 1;
-                }
+            // Which keys this save may delete: with a dirty set, only
+            // the marked ones, because an unmarked key absent from
+            // `rows` was not built rather than taken out. A marked key
+            // the file does not hold is skipped: a remove of a record
+            // that was never saved is not a row to delete.
+            // `None` for a table of `WHOLE_TABLES` even under a
+            // dirty set. Those are rebuilt entire, so a key missing
+            // from `rows` really is a row to delete, and reading
+            // their absence from `Dirty` as "nothing marked" would
+            // leave every one of their deletes unwritten.
+            let marked = dirty.as_ref().and_then(|dirty| {
+                dirty
+                    .tables()
+                    .into_iter()
+                    .find(|(name, _)| *name == table)
+                    .map(|(_, keys)| keys)
+            });
+            let gone: Vec<&String> = match marked {
+                None => before.keys().filter(|k| !now.contains_key(*k)).collect(),
+                Some(keys) => keys
+                    .iter()
+                    .filter(|k| !now.contains_key(*k) && before.contains_key(*k))
+                    .collect(),
+            };
+            for key in gone {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE user_id = ?1 AND key = ?2"),
+                    params![self.user, key],
+                )
+                .map_err(database)?;
+                written += 1;
             }
         }
         written += write_catalogue(
@@ -1071,12 +1201,44 @@ impl Database {
         )?;
         also(&tx, &self.path)?;
         tx.commit().map_err(database)?;
-        self.saved = now_digests;
+        match &dirty {
+            None => self.saved = now_digests,
+            Some(dirty) => {
+                for table in WHOLE_TABLES {
+                    match now_digests.get(table) {
+                        Some(digested) => {
+                            self.saved.insert(table, digested.clone());
+                        }
+                        None => {
+                            self.saved.remove(table);
+                        }
+                    }
+                }
+                for (table, keys) in dirty.tables() {
+                    let saved = self.saved.entry(table).or_default();
+                    for key in keys {
+                        match now_digests.get(table).and_then(|t| t.get(key)) {
+                            Some(digest) => {
+                                saved.insert(key.clone(), *digest);
+                            }
+                            None => {
+                                saved.remove(key);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.saved_catalogue = catalogue;
         if self.saved_blob_refs != self.blob_refs {
             self.saved_blob_refs = self.blob_refs.clone();
         }
         Ok(written)
+    }
+
+    /// Which database this is, for [`Prepared::of`].
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     /// Whether the database holds a store.
@@ -1922,7 +2084,7 @@ mod tests {
             mimid_agent_core::users::ensure(&Connection::open(&path).unwrap(), BOB, "t").unwrap();
         let mut db = Database::open(&path, &tenant).unwrap();
         let user = db.user();
-        let state = State::new(BOB);
+        let mut state = State::new(BOB);
         let mut table = SelfStateTable::new();
         let _ = table.apply_ops(
             Version {
@@ -1935,16 +2097,20 @@ mod tests {
                 base: None,
             })],
         );
-        let failed = db.save_with(Prepared::of(&state).unwrap(), |tx, path| {
-            write_self_state(tx, path, user, &table)?;
-            Err(FileError::Malformed("the caller's own failure".to_owned()))
-        });
+        let failed = db.save_with(
+            Prepared::of(&mut state, Some(db.id())).unwrap(),
+            |tx, path| {
+                write_self_state(tx, path, user, &table)?;
+                Err(FileError::Malformed("the caller's own failure".to_owned()))
+            },
+        );
         assert!(matches!(failed, Err(FileError::Malformed(_))));
         assert!(db.load_self_state().unwrap().is_empty());
         assert_eq!(table.changes().0.len(), 1);
-        db.save_with(Prepared::of(&state).unwrap(), |tx, path| {
-            write_self_state(tx, path, user, &table).map(|_| ())
-        })
+        db.save_with(
+            Prepared::of(&mut state, Some(db.id())).unwrap(),
+            |tx, path| write_self_state(tx, path, user, &table).map(|_| ()),
+        )
         .unwrap();
         table.written();
         let back = db.load_self_state().unwrap();
@@ -2140,17 +2306,91 @@ mod tests {
         assert_sqlite_error(&error, rusqlite::ErrorCode::ReadOnly, "readonly");
     }
 
+    /// Every table a save writes is either marked key by key or
+    /// rebuilt whole, and no table is both.
+    ///
+    /// The guard over the gap that cost a bug here: a table absent
+    /// from both lists is read as "nothing marked" by the delete
+    /// sweep, so its rows are never deleted. A table in both would
+    /// have its deletes decided twice. Neither shows in a round trip,
+    /// because both leave a row behind rather than writing a wrong
+    /// one, and only a save that takes something OUT would notice.
+    #[test]
+    fn a_save_either_marks_a_tables_keys_or_rebuilds_it_whole() {
+        let marked: Vec<&str> = Dirty::default()
+            .tables()
+            .into_iter()
+            .map(|(table, _)| table)
+            .collect();
+        let mut covered: Vec<&str> = marked.clone();
+        covered.extend(WHOLE_TABLES);
+        covered.sort_unstable();
+
+        let mut every: Vec<&str> = TABLES.into_iter().map(|(table, _)| table).collect();
+        every.sort_unstable();
+
+        assert_eq!(covered, every, "every table is in exactly one list");
+        for table in marked {
+            assert!(
+                !WHOLE_TABLES.contains(&table),
+                "{table} is marked key by key and rebuilt whole"
+            );
+        }
+    }
+
+    /// A save that fails leaves the state's marks where a later save
+    /// will find them.
+    ///
+    /// `Prepared::of` takes the marks before the write, so a failure
+    /// that did not give them back would leave the record marked
+    /// nowhere: the next save would find nothing to do and write
+    /// nothing, and the record would be gone at the next restart with
+    /// no error anywhere. Every other failed-save test in the
+    /// workspace restarts the process afterwards and reads the state
+    /// from the file again, which cannot show this.
+    #[test]
+    fn a_failed_save_leaves_its_marks_for_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open_db(&dir);
+        let mut state = State::new(BOB);
+        // Saved once, so that the state is this database's and the
+        // save below is the marked path rather than a full rebuild.
+        db.save(&mut state).unwrap();
+
+        // Enough rows to need pages the database does not have, so
+        // that `full` makes the write fail: it caps the file at the
+        // pages already in it, and one small row fits in those.
+        for i in 0..5_000 {
+            state.read_position_or_new(format!("C{i}"), "R1".to_owned());
+        }
+        full(&db);
+        assert!(db.save(&mut state).is_err(), "the disk is full");
+
+        db.connection
+            .pragma_update(None, "max_page_count", 1_073_741_823)
+            .unwrap();
+        assert!(
+            db.save(&mut state).unwrap() > 0,
+            "the retry writes the row the failed save marked"
+        );
+        let read = db.load(BOB).unwrap().unwrap();
+        assert!(
+            read.read_positions().contains_key("C4999"),
+            "and the records are in the file"
+        );
+    }
+
     /// The blob-reference write through the call a store makes, so the path
     /// of the database reaches its error.
     #[test]
     fn a_save_reports_a_full_disk_writing_blob_references_as_a_database_error() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = open_db(&dir);
-        let state = State::new(BOB);
-        db.save(&state).unwrap();
+        let mut state = State::new(BOB);
+        db.save(&mut state).unwrap();
         db.set_blob_refs(blob_ids(10_000));
         full(&db);
-        let error = db.save(&state).unwrap_err();
+        let error = db.save(&mut state).unwrap_err();
         assert_sqlite_error(&error, rusqlite::ErrorCode::DiskFull, "disk is full");
     }
 
@@ -2160,14 +2400,14 @@ mod tests {
     fn a_save_reports_a_full_disk_writing_the_catalogue_as_a_database_error() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = open_db(&dir);
-        db.save(&State::new(BOB)).unwrap();
+        db.save(&mut State::new(BOB)).unwrap();
         let mut state = State::new(BOB);
         state.catalogue = filled_catalogue(
             crate::catalogue::MAX_CATALOGUE_ROOMS,
             crate::catalogue::MAX_SIGHTINGS_PER_ROOM,
         );
         full(&db);
-        let error = db.save(&state).unwrap_err();
+        let error = db.save(&mut state).unwrap_err();
         assert_sqlite_error(&error, rusqlite::ErrorCode::DiskFull, "disk is full");
     }
 
@@ -2227,7 +2467,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mimid.sqlite");
         let mut db = open_db(&dir);
-        db.save(&State::new(BOB)).unwrap();
+        db.save(&mut State::new(BOB)).unwrap();
         drop(db);
         let connection = Connection::open(&path).unwrap();
         connection
@@ -2297,7 +2537,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mimid.sqlite");
         let mut db = open_db(&dir);
-        db.save(&State::new(BOB)).unwrap();
+        db.save(&mut State::new(BOB)).unwrap();
         drop(db);
         let connection = Connection::open(&path).unwrap();
         connection

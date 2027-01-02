@@ -367,14 +367,13 @@ fn two_users_rows_in_the_same_tables_are_apart() {
     let (mut bob, _) = open_for(&path, BOB);
     // The same room key in each, at different rooms; different feed
     // sequences.
-    let alices = state(ALICE, "mimi://a.example/r/alices", 7);
-    let bobs = state(BOB, "mimi://a.example/r/bobs", 40);
-    alice.save(&alices).unwrap();
-    bob.save(&bobs).unwrap();
+    let mut alices = state(ALICE, "mimi://a.example/r/alices", 7);
+    let mut bobs = state(BOB, "mimi://a.example/r/bobs", 40);
+    alice.save(&mut alices).unwrap();
+    bob.save(&mut bobs).unwrap();
     // A second save of alice's moves her sequence on and leaves bob's.
-    let mut alices = alices;
     alices.next_seq = 8;
-    alice.save(&alices).unwrap();
+    alice.save(&mut alices).unwrap();
     drop((alice, bob));
 
     let (mut alice, _) = open_for(&path, ALICE);
@@ -403,7 +402,7 @@ fn a_blob_another_user_references_is_in_use() {
     let shared = format!("s{}", "ab".repeat(32));
     let hers = format!("s{}", "cd".repeat(32));
     alice.set_blob_refs([shared.clone(), hers.clone()].into_iter().collect());
-    alice.save(&State::new(ALICE)).unwrap();
+    alice.save(&mut State::new(ALICE)).unwrap();
     // Bob holds neither, and sees both as alice's.
     let others = bob.blobs_of_others().unwrap();
     assert!(
@@ -412,7 +411,7 @@ fn a_blob_another_user_references_is_in_use() {
     );
     // Alice lets one go: it is no longer anyone's.
     alice.set_blob_refs([shared.clone()].into_iter().collect());
-    alice.save(&State::new(ALICE)).unwrap();
+    alice.save(&mut State::new(ALICE)).unwrap();
     let others = bob.blobs_of_others().unwrap();
     assert!(others.contains(&shared), "{others:?}");
     assert!(!others.contains(&hers), "{others:?}");
