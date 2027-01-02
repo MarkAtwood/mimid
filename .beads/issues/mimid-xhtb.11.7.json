@@ -1,0 +1,26 @@
+{
+  "id": "mimid-xhtb.11.7",
+  "title": "mimi-mls depends on emls declaring app_data_dictionary for leaves and KeyPackages",
+  "description": "A standing dependency on emls behaviour that nothing in mimid's code\nrecords, found 2027-01-01 while the emls agent was narrowing §17.3\nplacement.\n\nTHE FACT. mimid reads app_data_dictionary off a LeafNode\n(rfc9420.rs's leaf_dictionary, used by KeyPackage::verify) and off a\nKeyPackage's own extension list (the last_resort read). emls main now\nenforces RFC 9420 §17.3 placement ON RECEIVE for all four carriers,\nnot only on send. Both of mimid's placements stay legal for one\nreason and one only: app_data_dictionary is 0x0006, outside the five\ntypes RFC 9420 defines, so Registry::extension_messages falls through\nto the registered handler, and emls_extensions' DictionaryRules\ndeclares KEY_PACKAGE | LEAF_NODE | GROUP_CONTEXT | GROUP_INFO.\nlast_resort_key_package is a ComponentId inside the dictionary rather\nthan an extension type, so it rides on the same declaration.\n\nWHY IT IS WORTH A BEAD. That declaration used to be documentation of\nwhere a dictionary may go. It is now load-bearing in both\ndirections: narrowing DictionaryRules::messages would start refusing\ndictionaries that travelled fine before, and mimid's leaves and\nKeyPackages are exactly what would be refused. Nothing in mimid says\nso. A mimid maintainer meeting the failure would see a validation\nrefusal from emls about a placement mimid never chose, with no\npointer to the declaration that decided it.\n\nNOT A BUG AND NOTHING TO DO NOW. mimid is correct as it stands and\nthe checks agree with it. This is here so that the next person to\nread an ExtensionPlacement refusal, or to consider a different\ndictionary placement, finds the reason in one hop.\n\nWHERE IT WOULD BITE: crates/mimi-mls/src/wire/rfc9420.rs,\nleaf_dictionary and read_dictionary, and the emls_registry() in\nwire.rs whose emls_extensions::register call installs the handler.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2027-01-02T01:34:21.65281478Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2027-01-02T01:34:21.65281478Z",
+  "labels": [
+    "architecture",
+    "mls"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-xhtb.11.7",
+      "depends_on_id": "mimid-xhtb.11",
+      "type": "parent-child",
+      "created_at": "2027-01-02T01:34:22.643408861Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}
