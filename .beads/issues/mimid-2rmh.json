@@ -1,0 +1,12 @@
+{
+  "id": "mimid-2rmh",
+  "title": "A test hangs to nextest's ten-minute kill in a full workspace run, identity not yet known",
+  "description": "Seen 2027-01-01, once in ten full cargo nextest run --workspace\n--all-features runs:\n\n  run 9: Summary [638.606s] 4771 tests run: 4770 passed,\n         1 timed out, 19 skipped\n\n638s against ~115s for every other run in the set. One test ran to\nthe ten-minute cap in .config/nextest.toml and was killed.\n\nWHICH TEST IS NOT KNOWN, and that is my fault rather than a property\nof the bug. The loop that ran the ten runs counted failures with a\ngrep for FAIL and deleted the log of any run matching nothing. A\ntimeout does not print FAIL, so run 9 counted as clean and its log\nwent. Twelve further runs are in flight with every log kept and the\npattern widened to FAIL, TIMEOUT, SIGSEGV, ABORT and TRY; the first\nrecurrence names the test. The rule this cost: do not count failures\nwith a pattern narrower than the failures.\n\nWHY P2 RATHER THAN P3, higher than the two flakes found beside it. A\ntest that fails is a test that fails. A test that hangs for ten\nminutes holds a CI run and, per AGENTS.md, is the thing an agent is\nsupposed to notice in minutes and act on rather than wait out. Two\nhangs on 2026-12-10 sat an hour each. A hang whose identity is\nunknown cannot be watched for.\n\nRELATED, NOT ASSUMED TO BE THE SAME. mimid-mrtd (a bulk connection's\nClose never arriving) and mimid-9oty (a reconnecting SSE stream's\nfirst frame never arriving) came out of the same ten runs. All three\nappear only in full-suite runs and never in isolation. That is a\nreason to hold them near each other, not a reason to treat them as\none bug: 9oty already has a mechanism of its own, a dependency's\nexponential backoff, that the other two do not share.\n\nWHAT TO DO WHEN IT RECURS. Take the test's name from the kept log,\nthen, while it is still hung rather than after the run ends, look at\nthe process: a test in a futex wait at no CPU is a hang and not slow\nwork, and that distinction is only observable live.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2027-01-02T02:54:33.929087Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2027-01-02T02:54:33.929087Z"
+}
