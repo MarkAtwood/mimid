@@ -777,15 +777,24 @@ impl Store {
     /// The rows and the blobs the records name are worked out first,
     /// before the turn of the file's write gate
     /// (`mimid_agent_core::write_gate`), at which every other user's
-    /// writes wait: that work is in proportion to this user's history
-    /// (bead mimid-hehk.6). With nothing to write (no row differs from
-    /// the last save, no self-state register changed, no delivery) no
-    /// turn is taken at all.
+    /// writes wait (bead mimid-hehk.6). With nothing to write (no row
+    /// differs from the last save, no self-state register changed, no
+    /// delivery) no turn is taken at all.
+    ///
+    /// The rows are in proportion to what changed rather than to this
+    /// user's history: `State` marks the keys its methods write and a
+    /// save reads only those (bead mimid-hehk.260.1). The blob scan
+    /// still walks every message, which at 200_000 of them is 6.6ms
+    /// of the work before the gate. That is all of it: a save at that
+    /// size costs 1767ms once a front end is attached, because
+    /// [`Frontend::before_save`] projects every record, and the whole
+    /// of this function is the 6.6ms (bead mimid-hehk.260.2).
     ///
     /// It is done under the state lock rather than over a copy of the
     /// records. The copy cost as much as the work it was avoiding a
-    /// wait for: measured at 200_000 messages, cloning the `State` was
-    /// 146ms of a 374ms save, more than the serialization itself (bead
+    /// wait for: measured at 200_000 messages, before the dirty set
+    /// and with no front end attached, cloning the `State` was 146ms
+    /// of a 374ms save, more than the serialization itself (bead
     /// mimid-hehk.260.1). So a reader of this user's state waits for
     /// the rows to be built instead of proceeding against a copy.
     /// [`Store::own_blobs`] already took the two locks in this order.
