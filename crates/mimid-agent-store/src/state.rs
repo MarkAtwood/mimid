@@ -377,6 +377,20 @@ impl State {
         self.saving.dirty.absorb(dirty);
     }
 
+    /// Changes a read position and does not mark it: the mistake the
+    /// marking methods exist to prevent, made on purpose so that
+    /// `db::tests` can show a save catches one.
+    ///
+    /// The maps are private, so this is the only way left to make it,
+    /// which is the point of their being private. A new method that
+    /// forgot to mark would be this, by accident.
+    #[cfg(test)]
+    pub(crate) fn write_without_marking_for_test(&mut self, key: &str, at: u64) {
+        if let Some(position) = self.read_positions.get_mut(key) {
+            position.at = Some(at);
+        }
+    }
+
     /// Records that this state is now what the database `id` holds, so
     /// that later saves to it write only what [`Dirty`] marks.
     pub(crate) fn saved_to(&mut self, id: u64) {

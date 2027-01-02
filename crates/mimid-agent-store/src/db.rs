@@ -437,6 +437,13 @@ fn digest(row: &Row) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// A digest as hex, for the message of
+/// [`Database::check_against_a_full_rebuild`].
+#[cfg(debug_assertions)]
+fn hex(digest: &[u8; 32]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// [`digest`] of every row.
 fn digests(rows: &Rows) -> Saved {
     rows.iter()
@@ -638,6 +645,11 @@ pub(crate) struct Prepared {
     /// The keys this save reconciles, or `None` to reconcile every
     /// row.
     dirty: Option<Dirty>,
+    /// Every row of the state, built in debug builds only, for the
+    /// save to check what the marks produced against
+    /// ([`Database::check_against_a_full_rebuild`]).
+    #[cfg(debug_assertions)]
+    full: Rows,
     /// The marks taken from the state, to give back if the save does
     /// not commit ([`Prepared::taken`]).
     ///
@@ -674,11 +686,21 @@ impl Prepared {
                 return Err(error);
             }
         };
+        #[cfg(debug_assertions)]
+        let full = match rows_of(state, None) {
+            Ok(full) => full,
+            Err(error) => {
+                state.return_dirty(taken);
+                return Err(error);
+            }
+        };
         Ok(Self {
             rows,
             catalogue: state.catalogue.clone(),
             dirty: complete.then(|| taken.clone()),
             taken,
+            #[cfg(debug_assertions)]
+            full,
         })
     }
 
@@ -1113,6 +1135,8 @@ impl Database {
             catalogue,
             dirty,
             taken: _,
+            #[cfg(debug_assertions)]
+            full,
         } = prepared;
         let now_digests = digests(&rows);
         let empty = BTreeMap::new();
@@ -1200,22 +1224,26 @@ impl Database {
             &self.blob_refs,
         )?;
         also(&tx, &self.path)?;
-        tx.commit().map_err(database)?;
-        match &dirty {
-            None => self.saved = now_digests,
+
+        // What the file will hold once this commits. Worked out
+        // before the commit so that the check below runs against it
+        // and not against a file already written.
+        let mut next = match &dirty {
+            None => now_digests,
             Some(dirty) => {
+                let mut next = std::mem::take(&mut self.saved);
                 for table in WHOLE_TABLES {
                     match now_digests.get(table) {
                         Some(digested) => {
-                            self.saved.insert(table, digested.clone());
+                            next.insert(table, digested.clone());
                         }
                         None => {
-                            self.saved.remove(table);
+                            next.remove(table);
                         }
                     }
                 }
                 for (table, keys) in dirty.tables() {
-                    let saved = self.saved.entry(table).or_default();
+                    let saved = next.entry(table).or_default();
                     for key in keys {
                         match now_digests.get(table).and_then(|t| t.get(key)) {
                             Some(digest) => {
@@ -1227,13 +1255,71 @@ impl Database {
                         }
                     }
                 }
+                next
             }
-        }
+        };
+        // Empty tables are not written, so a table that lost its last
+        // row leaves an empty map behind where a full rebuild has no
+        // entry. The same rows either way; make the two comparable.
+        next.retain(|_, rows| !rows.is_empty());
+        #[cfg(debug_assertions)]
+        Self::check_against_a_full_rebuild(&next, &full);
+
+        tx.commit().map_err(database)?;
+        self.saved = next;
         self.saved_catalogue = catalogue;
         if self.saved_blob_refs != self.blob_refs {
             self.saved_blob_refs = self.blob_refs.clone();
         }
         Ok(written)
+    }
+
+    /// Fails the save if what the marked rows will leave in the file
+    /// is not what every row of the state says should be there.
+    ///
+    /// Both guards of bead mimid-hehk.260.1, not either: private
+    /// fields with marking methods still let a NEW method mutate and
+    /// forget to mark, and nothing would notice. This notices, in the
+    /// build every test in the workspace runs, which is where its
+    /// coverage comes from rather than from a test written for it.
+    ///
+    /// A panic rather than an error because it is a bug check, not a
+    /// condition a caller can meet or handle: the state and the file
+    /// have already diverged, and a save that reported it and carried
+    /// on would write the wrong rows. Debug only, so a release build
+    /// pays nothing; what a release build would lose silently is what
+    /// bead mimid-hehk.260.1.3's marking methods are for.
+    ///
+    /// Not a check a test could make after the fact. A record that is
+    /// never written is gone at the next restart with no error
+    /// anywhere, unlike the message index of bead mimid-hehk.208,
+    /// which could be rebuilt and compared.
+    ///
+    /// # Panics
+    ///
+    /// If `next` and a full rebuild differ, naming the table and key.
+    #[cfg(debug_assertions)]
+    fn check_against_a_full_rebuild(next: &Saved, full: &Rows) {
+        let full = digests(full);
+        let tables = next.keys().chain(full.keys()).collect::<BTreeSet<_>>();
+        for table in tables {
+            let empty = BTreeMap::new();
+            let saved = next.get(table).unwrap_or(&empty);
+            let rebuilt = full.get(table).unwrap_or(&empty);
+            if saved == rebuilt {
+                continue;
+            }
+            for key in saved.keys().chain(rebuilt.keys()).collect::<BTreeSet<_>>() {
+                assert!(
+                    saved.get(key) == rebuilt.get(key),
+                    "a save left {table} {key} as {left:?}, and the whole \
+                     state says {right:?}: a write that did not mark its key, \
+                     or marked the wrong one (bead mimid-hehk.260.1.4)",
+                    left = saved.get(key).map(hex),
+                    right = rebuilt.get(key).map(hex),
+                );
+            }
+        }
     }
 
     /// Which database this is, for [`Prepared::of`].
@@ -2336,6 +2422,27 @@ mod tests {
                 "{table} is marked key by key and rebuilt whole"
             );
         }
+    }
+
+    /// A save catches a write that changed a record and did not mark
+    /// it, naming the table and the key.
+    ///
+    /// The regression test for the check itself: without it this save
+    /// writes nothing, reports success, and the change is gone at the
+    /// next restart with no error anywhere. With the whole workspace
+    /// running in debug, this one deliberate offender stands for
+    /// every accidental one.
+    #[test]
+    #[should_panic(expected = "a write that did not mark its key")]
+    fn a_save_catches_a_write_that_did_not_mark_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open_db(&dir);
+        let mut state = State::new(BOB);
+        state.read_position_or_new("C1".to_owned(), "R1".to_owned());
+        db.save(&mut state).unwrap();
+
+        state.write_without_marking_for_test("C1", 1_700_000_000_000);
+        let _ = db.save(&mut state);
     }
 
     /// A save that fails leaves the state's marks where a later save
