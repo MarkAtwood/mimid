@@ -1,0 +1,26 @@
+{
+  "id": "mimid-hehk.260.2",
+  "title": "agent-store: own_blobs, before_save and keep_objects still walk the whole history",
+  "description": "The rest of mimid-hehk.260. Its sub-plan mimid-hehk.260.1 named four\nconsumers to move onto State's dirty set -- rows_of, own_blobs,\nbefore_save and keep_objects -- and landed rows_of only. The other\nthree are here, with what was found about each on 2027-01-01.\n\nWHAT STILL WALKS EVERY RECORD, per save, with the JMAP front end on,\nwhich is the default:\n\n1. store::referenced_blobs_of, over every message's attachments plus\n   a queued retraction's. Called from named_blobs_of, from\n   own_blobs_in, from Store::write, under the state lock and before\n   the rows are built.\n2. mimid-agent-jmap's Frontend::named_blobs, over the ext map of\n   every person, room, ban, message and read position, looking for\n   any property named blobId or ending in BlobId at any depth.\n3. its Frontend::before_save, which calls all::\u003cChatContact\u003e(),\n   all::\u003cChat\u003e(), all::\u003cChatBan\u003e(), all::\u003cMessage\u003e() and\n   all::\u003cReadPosition\u003e() and builds an Objects map of every one.\n4. keep_objects, a second pass over that map.\n\nWHY THIS IS NOT JUST MORE OF THE SAME. 1 and 2 are the same shape as\nrows_of and should fall out of the dirty set the same way, with one\ncatch worth saying out loud: a blob set is not a per-key thing. The\nsave needs the blobs the WHOLE state names, to know which ones\nnothing names any more, so a dirty set gives you the changed\nrecords' blobs and not the answer. The shape that works is an\nincremental set maintained as records change, which is a different\nand more failure-prone thing than marking a key -- a missed update\nthere lets go of a blob a message still names, which is data loss of\na different kind. mimid-hehk.260.1.4's save-time oracle is the\nprecedent for making that safe: keep the incremental set, and in\ndebug rebuild it in full and compare.\n\n3 and 4 are a different problem again. before_save re-projects\nthrough the JMAP layer, in another crate, and the dirty set does not\nreach it: Frontend sees a \u0026[Change], not State's marks. Either the\nChange list is enough to project incrementally, or Frontend needs to\nbe told what changed in a way it can use. That is a design question,\nnot a port.\n\nMEASURE FIRST, as mimid-hehk.260.1.5 did, and measure a WHOLE save\nthis time rather than rows_of alone. The 2027-01-01 numbers say\nrows_of and digest are no longer the cost at 200_000 messages; they\ndo not say what is. Find out which of the four dominates before\nbuilding anything, because 3 and 4 may well be most of it and they\nare the ones a dirty set does not fix.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2027-01-02T01:47:44.087391276Z",
+  "created_by": "claude-code/6ef004e3",
+  "updated_at": "2027-01-02T01:47:44.087391276Z",
+  "labels": [
+    "performance",
+    "review"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-hehk.260.2",
+      "depends_on_id": "mimid-hehk.260",
+      "type": "parent-child",
+      "created_at": "2027-01-02T01:47:44.175540625Z",
+      "created_by": "claude-code/6ef004e3",
+      "metadata": "{}"
+    }
+  ]
+}
